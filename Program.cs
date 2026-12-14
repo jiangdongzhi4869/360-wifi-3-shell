@@ -1176,72 +1176,39 @@ class MainForm : Form
         return running && !exiting && gen == icsGeneration;
     }
 
-    private void SetIcsStatus(int state)
+    private void MarkIcsReady(int gen)
     {
-        if (InvokeRequired)
+        AppLog.Write("ICS watchdog ready gen=" + gen);
+        try
         {
-            try { BeginInvoke(new Action<int>(SetIcsStatus), state); } catch { }
-            return;
+            BeginInvoke(new Action(delegate()
+            {
+                if (!IsIcsAlive(gen) || !running) return;
+                lblStatus.Text = "已开启";
+                lblStatus.ForeColor = Color.SeaGreen;
+            }));
         }
-        if (!running) return;
-        if (state == 1)
-        {
-            lblStatus.Text = "已开启";
-            lblStatus.ForeColor = Color.SeaGreen;
-        }
-        else if (state == 0)
-        {
-            lblStatus.Text = "已开启（正在配置共享…）";
-            lblStatus.ForeColor = Color.DarkOrange;
-        }
-        else
-        {
-            lblStatus.Text = "已开启（共享未就绪）";
-            lblStatus.ForeColor = Color.DarkOrange;
-        }
+        catch { }
     }
 
-    private void BeginIcsSetup(int gen)
+    private void StartIcsWatch(int gen)
     {
         Thread t = new Thread(delegate()
         {
-            int t0 = Environment.TickCount;
-            bool ok = RunIcsHelper("enable", 25000);
-            int ms = unchecked(Environment.TickCount - t0);
-            if (!IsIcsAlive(gen)) { AppLog.Write("ICS setup stale gen=" + gen); return; }
-            if (ok)
-            {
-                AppLog.Write("ICS ready ms=" + ms);
-                SetIcsStatus(1);
-                return;
-            }
-            AppLog.Write("ICS first attempt failed ms=" + ms + ", watchdog");
-            SetIcsStatus(0);
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 6; i++)
             {
                 for (int w = 0; w < 5; w++)
                 {
                     Thread.Sleep(1000);
                     if (!IsIcsAlive(gen)) return;
-                    if (IcsDnsWorks())
-                    {
-                        AppLog.Write("ICS watchdog ready " + (i + 1));
-                        SetIcsStatus(1);
-                        return;
-                    }
+                    if (IcsDnsWorks()) { MarkIcsReady(gen); return; }
                 }
                 AppLog.Write("ICS watchdog retry " + (i + 1));
-                ok = RunIcsHelper("enable", 25000);
+                bool ok = RunIcsHelper("enable", 35000);
                 if (!IsIcsAlive(gen)) return;
-                if (ok)
-                {
-                    AppLog.Write("ICS watchdog OK " + (i + 1));
-                    SetIcsStatus(1);
-                    return;
-                }
+                if (ok) { MarkIcsReady(gen); return; }
             }
             AppLog.Write("ICS watchdog gave up");
-            SetIcsStatus(2);
         });
         t.IsBackground = true;
         t.Start();
@@ -1314,14 +1281,15 @@ class MainForm : Form
     private void OnApStarted(string ssid, string error)
     {
         AppLog.Write("OnApStarted error=" + (error == null ? "" : error));
-        starting = false;
         if (exiting)
         {
+            starting = false;
             try { ap.Stop(); } catch { }
             return;
         }
         if (error != null)
         {
+            starting = false;
             try { ap.Stop(); } catch { }
             running = false;
             SetBusy(false, "启动失败");
@@ -1347,33 +1315,46 @@ class MainForm : Form
             dhcp = null;
         }
 
+        AppLog.Write("AP ready, ICS setup begin gen=" + gen);
+        Thread t = new Thread(delegate() { FinishStart(ssid, gen); });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void FinishStart(string ssid, int gen)
+    {
+        int t0 = Environment.TickCount;
+        bool ok = RunIcsHelper("enable", 35000);
+        int ms = unchecked(Environment.TickCount - t0);
+        AppLog.Write("ICS enable done ok=" + ok + " ms=" + ms);
+        if (exiting || gen != icsGeneration)
+        {
+            AppLog.Write("start stale gen=" + gen);
+            starting = false;
+            return;
+        }
+        try { BeginInvoke(new Action(delegate() { FinalizeStart(ssid, gen, ok); })); }
+        catch { starting = false; }
+    }
+
+    private void FinalizeStart(string ssid, int gen, bool icsOk)
+    {
+        if (exiting || gen != icsGeneration) { starting = false; return; }
+        starting = false;
         running = true;
         lastTraffic.Clear();
         lastTrafficTime = DateTime.Now;
         try { meter = new NetMeter(); meter.Start(); }
         catch { meter = null; }
         if (deviceTimer != null) deviceTimer.Start();
-        SetBusy(false, "已开启（正在配置共享…）");
-        lblStatus.ForeColor = Color.DarkOrange;
+        SetBusy(false, icsOk ? "已开启" : "已开启（共享异常）");
+        lblStatus.ForeColor = icsOk ? Color.SeaGreen : Color.DarkOrange;
         lblInfo.Text = string.Format("SSID：{0}    热点 IP：192.168.137.1    上行：{1}", ssid, upConn.Name);
         btnToggle.Text = "关闭热点";
         SaveSettings();
         tray.ShowBalloonTip(2000, "360随身WiFi 3", "热点已开启：" + ssid, ToolTipIcon.Info);
-        AppLog.Write("AP ready, ICS setup async gen=" + gen);
-        BeginIcsSetup(gen);
-    }
-
-    private void StartIcsDisable(string upName, string apName, int gen)
-    {
-        Thread t = new Thread(delegate()
-        {
-            if (gen != icsGeneration) { AppLog.Write("ICS disable skipped (superseded)"); return; }
-            int a = Environment.TickCount;
-            bool ok = RunIcsHelper("disable", upName, apName, 15000);
-            AppLog.Write("ICS disable async ok=" + ok + " ms=" + unchecked(Environment.TickCount - a));
-        });
-        t.IsBackground = true;
-        t.Start();
+        AppLog.Write("AP fully ready status=" + (icsOk ? "OK" : "PARTIAL"));
+        if (!icsOk) StartIcsWatch(gen);
     }
 
     private void StopHotspot()
@@ -1384,12 +1365,21 @@ class MainForm : Form
         CancelIcsHelper();
         int gen = ++icsGeneration;
         if (dhcp != null) { dhcp.Stop(); dhcp = null; }
-        AppLog.Write("Stop: dhcp " + unchecked(Environment.TickCount - t0));
         if (meter != null) { meter.Stop(); meter = null; }
         if (deviceTimer != null) deviceTimer.Stop();
         UnblockAll();
         pendingMacs.Clear();
         AppLog.Write("Stop: aux " + unchecked(Environment.TickCount - t0));
+        string upName = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
+        string apName = apConn == null ? "WLAN 2" : apConn.Name;
+        Thread t = new Thread(delegate() { FinishStop(gen, upName, apName); });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void FinishStop(int gen, string upName, string apName)
+    {
+        int t0 = Environment.TickCount;
         string error = null;
         try { ap.Stop(); }
         catch (Exception ex)
@@ -1398,16 +1388,21 @@ class MainForm : Form
             try { ap.Stop(); } catch { }
         }
         AppLog.Write("Stop: ap.Stop " + unchecked(Environment.TickCount - t0));
-        string upName = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
-        string apName = apConn == null ? "WLAN 2" : apConn.Name;
-        StartIcsDisable(upName, apName, gen);
+        bool ok = RunIcsHelper("disable", upName, apName, 30000);
+        AppLog.Write("Stop: ics disable ok=" + ok + " total=" + unchecked(Environment.TickCount - t0));
+        try { BeginInvoke(new Action(delegate() { FinalizeStop(gen, error); })); }
+        catch { running = false; }
+    }
 
+    private void FinalizeStop(int gen, string error)
+    {
+        if (gen != icsGeneration) return;
         running = false;
         SetBusy(false, error == null ? "已关闭" : "关闭时出错");
         lblStatus.ForeColor = error == null ? Color.DimGray : Color.Firebrick;
         lblInfo.Text = apConn == null ? "请插入 360 随身WiFi 3" : "热点网卡：" + apConn.Name;
         btnToggle.Text = "开启热点";
-        AppLog.Write("Stop: ui " + unchecked(Environment.TickCount - t0));
+        AppLog.Write("Stop: ui done");
         if (error != null)
             MessageBox.Show(this, "关闭时出错：" + error, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
@@ -1421,7 +1416,7 @@ class MainForm : Form
         if (deviceTimer != null) deviceTimer.Stop();
         UnblockAll();
         pendingMacs.Clear();
-        RunIcsHelper("disable", 15000);
+        RunIcsHelper("disable", 30000);
         try
         {
             if (ics != null && upConn != null && apConn != null) ics.Disable(upConn, apConn);

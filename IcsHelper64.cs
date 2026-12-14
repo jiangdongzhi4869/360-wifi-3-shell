@@ -234,15 +234,28 @@ class IcsHelper64
             if (up != null)
             {
                 dynamic c = sm.INetSharingConfigurationForINetConnection(up.Obj);
-                if ((bool)c.SharingEnabled) c.DisableSharing();
+                if ((bool)c.SharingEnabled)
+                {
+                    int t0 = Environment.TickCount;
+                    c.DisableSharing();
+                    Log("disable public ms=" + unchecked(Environment.TickCount - t0));
+                }
             }
             if (ap != null)
             {
                 dynamic c = sm.INetSharingConfigurationForINetConnection(ap.Obj);
-                if ((bool)c.SharingEnabled) c.DisableSharing();
+                bool en = false;
+                try { en = (bool)c.SharingEnabled; } catch { }
+                Log("private enabled after public=" + en);
+                if (en)
+                {
+                    int t0 = Environment.TickCount;
+                    c.DisableSharing();
+                    Log("disable private ms=" + unchecked(Environment.TickCount - t0));
+                }
             }
         }
-        catch { }
+        catch (Exception ex) { Log("disable error " + ex.Message); }
     }
 
     static int Main(string[] args)
