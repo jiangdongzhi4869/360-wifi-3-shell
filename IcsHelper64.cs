@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.ServiceProcess;
 using System.Text;
@@ -18,6 +19,7 @@ class IcsHelper64
 
     static dynamic sm;
     static string logPath;
+    static int dnsSeq = 0x1200;
 
     static void Log(string s)
     {
@@ -42,36 +44,6 @@ class IcsHelper64
             }
         }
         catch { }
-    }
-
-    static void RestartServices()
-    {
-        try
-        {
-            using (ServiceController sa = new ServiceController("SharedAccess"))
-            {
-                if (sa.Status == ServiceControllerStatus.Running)
-                {
-                    sa.Stop();
-                    sa.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(8));
-                }
-            }
-        }
-        catch { }
-        try
-        {
-            using (ServiceController ip = new ServiceController("ipnat"))
-            {
-                if (ip.Status == ServiceControllerStatus.Running)
-                {
-                    ip.Stop();
-                    ip.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(5));
-                }
-            }
-        }
-        catch { }
-        EnsureService("SharedAccess");
-        EnsureService("ipnat");
     }
 
     static List<Conn> List()
@@ -102,6 +74,48 @@ class IcsHelper64
         return null;
     }
 
+    static List<IPAddress> GetIPv4(string name)
+    {
+        List<IPAddress> list = new List<IPAddress>();
+        try
+        {
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.Name != name) continue;
+                foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork) list.Add(ua.Address);
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    static bool HasGatewayIp(string apName)
+    {
+        foreach (IPAddress a in GetIPv4(apName))
+            if (a.ToString() == "192.168.137.1") return true;
+        return false;
+    }
+
+    static bool OnlyGatewayIp(string apName)
+    {
+        List<IPAddress> list = GetIPv4(apName);
+        return list.Count == 1 && list[0].ToString() == "192.168.137.1";
+    }
+
+    static bool WaitForGatewayIp(string apName, int timeoutMs)
+    {
+        int t0 = Environment.TickCount;
+        while (true)
+        {
+            if (HasGatewayIp(apName)) return true;
+            if (unchecked(Environment.TickCount - t0) >= timeoutMs) return false;
+            Thread.Sleep(100);
+        }
+    }
+
     static void SetStaticIp(string apName)
     {
         try
@@ -117,18 +131,19 @@ class IcsHelper64
         catch (Exception ex) { Log("static ip error " + ex.Message); }
     }
 
-    static bool DnsWorks()
+    static bool DnsWorks(int timeoutMs)
     {
         try
         {
+            int id = Interlocked.Increment(ref dnsSeq) & 0xFFFF;
             byte[] q = new byte[] {
-                0x12,0x34,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
-                3,(byte)'w',(byte)'w',(byte)'w',7,(byte)'b',(byte)'a',(byte)'i',(byte)'d',(byte)'u',3,(byte)'c',(byte)'o',(byte)'m',0,
+                (byte)(id >> 8),(byte)id,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+                3,(byte)'w',(byte)'w',(byte)'w',5,(byte)'b',(byte)'a',(byte)'i',(byte)'d',(byte)'u',3,(byte)'c',(byte)'o',(byte)'m',0,
                 0x00,0x01,0x00,0x01
             };
             using (UdpClient u = new UdpClient())
             {
-                u.Client.ReceiveTimeout = 2500;
+                u.Client.ReceiveTimeout = timeoutMs;
                 u.Send(q, q.Length, new IPEndPoint(IPAddress.Parse("192.168.137.1"), 53));
                 IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
                 byte[] r = u.Receive(ref ep);
@@ -138,7 +153,20 @@ class IcsHelper64
         catch { return false; }
     }
 
-    static bool Enable(string upName, string apName)
+    static bool DnsReady(int timeoutMs)
+    {
+        int t0 = Environment.TickCount;
+        while (true)
+        {
+            int left = timeoutMs - unchecked(Environment.TickCount - t0);
+            if (left <= 0) return false;
+            int wait = left < 800 ? left : 800;
+            if (DnsWorks(wait)) return true;
+            Thread.Sleep(150);
+        }
+    }
+
+    static bool EnsureConfigured(string upName, string apName)
     {
         EnsureService("NlaSvc");
         EnsureService("SharedAccess");
@@ -149,44 +177,49 @@ class IcsHelper64
         if (up == null || ap == null) { Log("conn missing up=" + upName + " ap=" + apName); return false; }
         dynamic pc = sm.INetSharingConfigurationForINetConnection(up.Obj);
         dynamic qc = sm.INetSharingConfigurationForINetConnection(ap.Obj);
-        bool was = false;
-        if ((bool)pc.SharingEnabled) { pc.DisableSharing(); was = true; }
-        if ((bool)qc.SharingEnabled) { qc.DisableSharing(); was = true; }
-        Log("enable was=" + was);
-        if (was) Thread.Sleep(3000);
-        pc.EnableSharing(0);
-        qc.EnableSharing(1);
-        EnsureService("ipnat");
-        SetStaticIp(apName);
-        Thread.Sleep(4000);
-        bool ok = DnsWorks();
-        Log("dns first=" + ok);
-        if (!ok)
+        bool bothOn = false;
+        try { bothOn = (bool)pc.SharingEnabled && (bool)qc.SharingEnabled; } catch { }
+        if (bothOn)
         {
-            Log("retry restart services");
-            RestartServices();
-            try
-            {
-                Type t2 = Type.GetTypeFromProgID("HNetCfg.HNetShare");
-                if (t2 != null) sm = Activator.CreateInstance(t2);
-            }
-            catch { }
-            list = List();
-            up = Find(list, upName);
-            ap = Find(list, apName);
-            if (up == null || ap == null) return false;
-            pc = sm.INetSharingConfigurationForINetConnection(up.Obj);
-            qc = sm.INetSharingConfigurationForINetConnection(ap.Obj);
-            if ((bool)pc.SharingEnabled) pc.DisableSharing();
-            if ((bool)qc.SharingEnabled) qc.DisableSharing();
-            Thread.Sleep(3000);
+            Log("sharing already enabled");
+        }
+        else
+        {
+            bool was = false;
+            if ((bool)pc.SharingEnabled) { pc.DisableSharing(); was = true; }
+            if ((bool)qc.SharingEnabled) { qc.DisableSharing(); was = true; }
+            Log("enable was=" + was);
+            if (was) Thread.Sleep(500);
             pc.EnableSharing(0);
             qc.EnableSharing(1);
             EnsureService("ipnat");
+        }
+        if (!WaitForGatewayIp(apName, 3000) || !OnlyGatewayIp(apName))
+        {
             SetStaticIp(apName);
-            Thread.Sleep(4000);
-            ok = DnsWorks();
-            Log("dns retry=" + ok);
+            WaitForGatewayIp(apName, 1500);
+        }
+        return true;
+    }
+
+    static bool Enable(string upName, string apName)
+    {
+        if (!EnsureConfigured(upName, apName)) return false;
+        int t0 = Environment.TickCount;
+        bool ok = DnsReady(30000);
+        Log("dns=" + ok + " ms=" + unchecked(Environment.TickCount - t0));
+        if (!ok)
+        {
+            // Never tear down a working share just because DNS is slow.
+            // Only fix prerequisites that are actually missing.
+            if (!HasGatewayIp(apName))
+            {
+                Log("missing ip, set static");
+                SetStaticIp(apName);
+                WaitForGatewayIp(apName, 1500);
+            }
+            ok = DnsReady(2000);
+            Log("dns after check=" + ok);
         }
         return ok;
     }

@@ -772,12 +772,15 @@ class MainForm : Form
     private IcsConnection apConn;
     private IcsConnection upConn;
     private bool running;
-    private bool icsReady;
     private bool busy;
     private bool loadingSettings;
     private volatile bool starting;
     private bool exiting;
     private IniFile ini;
+    private readonly object icsLock = new object();
+    private readonly object helperProcLock = new object();
+    private Process helperProc;
+    private int icsGeneration;
 
     private TextBox txtSsid;
     private TextBox txtPsk;
@@ -1152,7 +1155,7 @@ class MainForm : Form
         {
             byte[] q = new byte[] {
                 0x12,0x34,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
-                3,(byte)'w',(byte)'w',(byte)'w',7,(byte)'b',(byte)'a',(byte)'i',(byte)'d',(byte)'u',3,(byte)'c',(byte)'o',(byte)'m',0,
+                3,(byte)'w',(byte)'w',(byte)'w',5,(byte)'b',(byte)'a',(byte)'i',(byte)'d',(byte)'u',3,(byte)'c',(byte)'o',(byte)'m',0,
                 0x00,0x01,0x00,0x01
             };
             using (UdpClient u = new UdpClient())
@@ -1167,59 +1170,138 @@ class MainForm : Form
         catch { return false; }
     }
 
-    private void StartIcsRetry()
+    private bool IsIcsAlive(int gen)
+    {
+        return running && !exiting && gen == icsGeneration;
+    }
+
+    private void SetIcsStatus(int state)
+    {
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<int>(SetIcsStatus), state); } catch { }
+            return;
+        }
+        if (!running) return;
+        if (state == 1)
+        {
+            lblStatus.Text = "已开启";
+            lblStatus.ForeColor = Color.SeaGreen;
+        }
+        else if (state == 0)
+        {
+            lblStatus.Text = "已开启（正在配置共享…）";
+            lblStatus.ForeColor = Color.DarkOrange;
+        }
+        else
+        {
+            lblStatus.Text = "已开启（共享未就绪）";
+            lblStatus.ForeColor = Color.DarkOrange;
+        }
+    }
+
+    private void BeginIcsSetup(int gen)
     {
         Thread t = new Thread(delegate()
         {
-            for (int i = 0; i < 8; i++)
+            int t0 = Environment.TickCount;
+            bool ok = RunIcsHelper("enable", 25000);
+            int ms = unchecked(Environment.TickCount - t0);
+            if (!IsIcsAlive(gen)) { AppLog.Write("ICS setup stale gen=" + gen); return; }
+            if (ok)
             {
-                Thread.Sleep(15000);
-                if (!running || icsReady) return;
-                AppLog.Write("ICS retry " + (i + 1));
-                if (RunIcsHelper("enable"))
+                AppLog.Write("ICS ready ms=" + ms);
+                SetIcsStatus(1);
+                return;
+            }
+            AppLog.Write("ICS first attempt failed ms=" + ms + ", watchdog");
+            SetIcsStatus(0);
+            for (int i = 0; i < 4; i++)
+            {
+                for (int w = 0; w < 5; w++)
                 {
-                    icsReady = true;
-                    AppLog.Write("ICS retry OK");
+                    Thread.Sleep(1000);
+                    if (!IsIcsAlive(gen)) return;
+                    if (IcsDnsWorks())
+                    {
+                        AppLog.Write("ICS watchdog ready " + (i + 1));
+                        SetIcsStatus(1);
+                        return;
+                    }
+                }
+                AppLog.Write("ICS watchdog retry " + (i + 1));
+                ok = RunIcsHelper("enable", 25000);
+                if (!IsIcsAlive(gen)) return;
+                if (ok)
+                {
+                    AppLog.Write("ICS watchdog OK " + (i + 1));
+                    SetIcsStatus(1);
                     return;
                 }
             }
+            AppLog.Write("ICS watchdog gave up");
+            SetIcsStatus(2);
         });
         t.IsBackground = true;
         t.Start();
     }
 
-    private bool RunIcsHelper(string action)
+    private void CancelIcsHelper()
     {
-        try
+        lock (helperProcLock)
         {
-            string exe = Path.Combine(Application.StartupPath, "IcsHelper64.exe");
-            if (!File.Exists(exe))
+            try
             {
-                AppLog.Write("IcsHelper64.exe missing");
-                return false;
+                if (helperProc != null && !helperProc.HasExited) helperProc.Kill();
             }
-            string up = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
-            string ap = apConn == null ? "WLAN 2" : apConn.Name;
-            ProcessStartInfo psi = new ProcessStartInfo(exe,
-                action + " \"" + up + "\" \"" + ap + "\"");
-            psi.CreateNoWindow = true;
-            psi.UseShellExecute = false;
-            Process p = Process.Start(psi);
-            if (p == null) return false;
-            p.WaitForExit(60000);
-            if (!p.HasExited)
-            {
-                try { p.Kill(); } catch { }
-                AppLog.Write("IcsHelper timeout");
-                return false;
-            }
-            AppLog.Write("IcsHelper " + action + " exit=" + p.ExitCode);
-            return p.ExitCode == 0;
+            catch { }
         }
-        catch (Exception ex)
+    }
+
+    private bool RunIcsHelper(string action, int timeoutMs)
+    {
+        lock (icsLock)
         {
-            AppLog.Write("IcsHelper exception " + ex.Message);
-            return false;
+            try
+            {
+                string exe = Path.Combine(Application.StartupPath, "IcsHelper64.exe");
+                if (!File.Exists(exe))
+                {
+                    AppLog.Write("IcsHelper64.exe missing");
+                    return false;
+                }
+                string up = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
+                string ap = apConn == null ? "WLAN 2" : apConn.Name;
+                ProcessStartInfo psi = new ProcessStartInfo(exe,
+                    action + " \"" + up + "\" \"" + ap + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                Process p = Process.Start(psi);
+                if (p == null) return false;
+                lock (helperProcLock) { helperProc = p; }
+                int t0 = Environment.TickCount;
+                while (!p.HasExited)
+                {
+                    if (timeoutMs > 0 && unchecked(Environment.TickCount - t0) >= timeoutMs)
+                    {
+                        try { p.Kill(); } catch { }
+                        AppLog.Write("IcsHelper timeout");
+                        return false;
+                    }
+                    Thread.Sleep(50);
+                }
+                AppLog.Write("IcsHelper " + action + " exit=" + p.ExitCode);
+                return p.ExitCode == 0;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("IcsHelper exception " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                lock (helperProcLock) { helperProc = null; }
+            }
         }
     }
 
@@ -1242,62 +1324,51 @@ class MainForm : Form
             return;
         }
 
+        int gen = ++icsGeneration;
         try
         {
             string upName = upConn.Name;
-            Thread.Sleep(3000);
-            AppLog.Write("IcsHelper enable");
-            icsReady = RunIcsHelper("enable");
-            if (!icsReady)
-            {
-                AppLog.Write("IcsHelper failed, will retry");
-            }
-            try
-            {
-                dhcp = new DhcpServer(
-                    IPAddress.Parse("192.168.137.1"),
-                    IPAddress.Parse("192.168.137.1"),
-                    GetUpstreamDns(upName));
-                dhcp.Start();
-                AppLog.Write("DHCP started");
-            }
-            catch { dhcp = null; }
+            dhcp = new DhcpServer(
+                IPAddress.Parse("192.168.137.1"),
+                IPAddress.Parse("192.168.137.1"),
+                GetUpstreamDns(upName));
+            dhcp.Start();
+            AppLog.Write("DHCP started");
         }
         catch (Exception ex)
         {
-            try { ap.Stop(); } catch { }
-            running = false;
-            SetBusy(false, "共享失败");
-            lblStatus.ForeColor = Color.Firebrick;
-            MessageBox.Show(this, "启用网络共享失败：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
+            AppLog.Write("DHCP failed " + ex.Message);
+            dhcp = null;
         }
 
         running = true;
-        if (!icsReady) StartIcsRetry();
         lastTraffic.Clear();
         lastTrafficTime = DateTime.Now;
         try { meter = new NetMeter(); meter.Start(); }
         catch { meter = null; }
         if (deviceTimer != null) deviceTimer.Start();
-        SetBusy(false, "已开启");
-        lblStatus.ForeColor = Color.SeaGreen;
+        SetBusy(false, "已开启（正在配置共享…）");
+        lblStatus.ForeColor = Color.DarkOrange;
         lblInfo.Text = string.Format("SSID：{0}    热点 IP：192.168.137.1    上行：{1}", ssid, upConn.Name);
         btnToggle.Text = "关闭热点";
         SaveSettings();
         tray.ShowBalloonTip(2000, "360随身WiFi 3", "热点已开启：" + ssid, ToolTipIcon.Info);
+        AppLog.Write("AP ready, ICS setup async gen=" + gen);
+        BeginIcsSetup(gen);
     }
 
     private void StopHotspot()
     {
         if (busy) return;
         SetBusy(true, "正在关闭...");
+        CancelIcsHelper();
+        icsGeneration++;
         if (dhcp != null) { dhcp.Stop(); dhcp = null; }
         if (meter != null) { meter.Stop(); meter = null; }
         if (deviceTimer != null) deviceTimer.Stop();
         UnblockAll();
         pendingMacs.Clear();
-        RunIcsHelper("disable");
+        RunIcsHelper("disable", 15000);
         string error = null;
         try
         {
@@ -1311,7 +1382,6 @@ class MainForm : Form
         }
 
         running = false;
-        icsReady = false;
         SetBusy(false, error == null ? "已关闭" : "关闭时出错");
         lblStatus.ForeColor = error == null ? Color.DimGray : Color.Firebrick;
         lblInfo.Text = apConn == null ? "请插入 360 随身WiFi 3" : "热点网卡：" + apConn.Name;
@@ -1322,12 +1392,14 @@ class MainForm : Form
 
     private void StopHotspotSync()
     {
+        CancelIcsHelper();
+        icsGeneration++;
         if (dhcp != null) { dhcp.Stop(); dhcp = null; }
         if (meter != null) { meter.Stop(); meter = null; }
         if (deviceTimer != null) deviceTimer.Stop();
         UnblockAll();
         pendingMacs.Clear();
-        RunIcsHelper("disable");
+        RunIcsHelper("disable", 15000);
         try
         {
             if (ics != null && upConn != null && apConn != null) ics.Disable(upConn, apConn);
@@ -1335,7 +1407,6 @@ class MainForm : Form
         catch { }
         try { ap.Stop(); } catch { }
         running = false;
-        icsReady = false;
     }
 
     private void LoadMacSet(string key, HashSet<string> set)
