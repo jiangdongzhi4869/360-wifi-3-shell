@@ -12,8 +12,6 @@
 
 ## 构建
 
-一键构建：双击 `build.cmd`（或命令行运行），会生成 x86 主程序和 x64 ICS 助手。
-
 需要 .NET Framework 4.x 的 `csc.exe`。
 
 x86 主程序：
