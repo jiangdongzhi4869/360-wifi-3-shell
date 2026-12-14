@@ -12,7 +12,11 @@
 
 ## 构建
 
-需要 .NET Framework 4.x。运行仓库根目录的 `build.cmd` 编译。
+需要 .NET Framework 4.x，仓库根目录的 [build.cmd](build.cmd)：
+
+```bat
+build.cmd
+```
 
 ## 运行时文件
 
