@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -101,6 +102,21 @@ class IcsHelper64
         return null;
     }
 
+    static void SetStaticIp(string apName)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("netsh.exe",
+                "interface ipv4 set address name=\"" + apName + "\" source=static addr=192.168.137.1 mask=255.255.255.0");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            Process p = Process.Start(psi);
+            if (p != null) p.WaitForExit(5000);
+            Log("static ip set on " + apName);
+        }
+        catch (Exception ex) { Log("static ip error " + ex.Message); }
+    }
+
     static bool DnsWorks()
     {
         try
@@ -141,13 +157,20 @@ class IcsHelper64
         pc.EnableSharing(0);
         qc.EnableSharing(1);
         EnsureService("ipnat");
-        Thread.Sleep(6000);
+        SetStaticIp(apName);
+        Thread.Sleep(4000);
         bool ok = DnsWorks();
         Log("dns first=" + ok);
         if (!ok)
         {
             Log("retry restart services");
             RestartServices();
+            try
+            {
+                Type t2 = Type.GetTypeFromProgID("HNetCfg.HNetShare");
+                if (t2 != null) sm = Activator.CreateInstance(t2);
+            }
+            catch { }
             list = List();
             up = Find(list, upName);
             ap = Find(list, apName);
@@ -160,7 +183,8 @@ class IcsHelper64
             pc.EnableSharing(0);
             qc.EnableSharing(1);
             EnsureService("ipnat");
-            Thread.Sleep(6000);
+            SetStaticIp(apName);
+            Thread.Sleep(4000);
             ok = DnsWorks();
             Log("dns retry=" + ok);
         }

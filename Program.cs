@@ -38,6 +38,8 @@ static class NativeAp
     public static extern int MTK_AP_WriteStaAccessInternetFlag(byte[] mac, int flag);
     [DllImport("iphlpapi.dll")]
     public static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 }
 
 class ApController
@@ -64,10 +66,13 @@ class ApController
     private static IntPtr BuildSetting(string ssid, string psk, int channel)
     {
         byte[] b = new byte[0x270];
+        bool open = string.IsNullOrEmpty(psk);
+        // mask: SSID | Channel | Auth | PSK (empty PSK clears old key in open mode)
         WriteInt(b, 0x00, 0x0F);
         WriteStr(b, 0x04, ssid, 32);
         WriteInt(b, 0x24, channel);
-        WriteInt(b, 0x28, 9);
+        // enumAuthenMode: 9 = WPA2-PSK; 0 falls to the driver's OPEN default
+        WriteInt(b, 0x28, open ? 0 : 9);
         WriteStr(b, 0x2C, psk, 64);
         b[0x70] = 0;
         IntPtr p = Marshal.AllocHGlobal(b.Length);
@@ -769,6 +774,7 @@ class MainForm : Form
     private bool running;
     private bool icsReady;
     private bool busy;
+    private bool loadingSettings;
     private volatile bool starting;
     private bool exiting;
     private IniFile ini;
@@ -916,6 +922,10 @@ class MainForm : Form
         tray.Visible = true;
         tray.DoubleClick += new EventHandler(trayShow_Click);
 
+        txtSsid.TextChanged += new EventHandler(settings_Changed);
+        txtPsk.TextChanged += new EventHandler(settings_Changed);
+        cmbUpstream.SelectedIndexChanged += new EventHandler(settings_Changed);
+
         FormClosing += new FormClosingEventHandler(MainForm_FormClosing);
         Load += new EventHandler(MainForm_Load);
     }
@@ -923,6 +933,7 @@ class MainForm : Form
     private void MainForm_Load(object sender, EventArgs e)
     {
         ini = new IniFile(Path.Combine(Application.StartupPath, "settings.ini"));
+        loadingSettings = true;
         txtSsid.Text = ini.Get("ssid", "360WiFi-3");
         txtPsk.Text = ini.Get("psk", "12345678");
         chkConfirm.Checked = ini.Get("confirm", "0") == "1";
@@ -932,6 +943,8 @@ class MainForm : Form
         deviceTimer.Interval = 1000;
         deviceTimer.Tick += new EventHandler(deviceTimer_Tick);
         ReloadConnections();
+        loadingSettings = false;
+        try { NativeAp.SendMessage(txtPsk.Handle, 0x1501, (IntPtr)1, "留空=无密码"); } catch { }
     }
 
     private void ReloadConnections()
@@ -1055,11 +1068,12 @@ class MainForm : Form
             MessageBox.Show(this, "SSID 长度需要 1-32 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (psk.Length < 8 || psk.Length > 63)
+        if (psk.Length > 0 && (psk.Length < 8 || psk.Length > 63))
         {
-            MessageBox.Show(this, "WPA2 密码长度需要 8-63 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "密码留空表示无密码；有密码时长度需要 8-63 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        SaveSettings();
 
         ReloadConnections();
         if (apConn == null)
@@ -1616,16 +1630,24 @@ class MainForm : Form
         lblStatus.Text = status;
     }
 
+    private void settings_Changed(object sender, EventArgs e)
+    {
+        SaveSettings();
+    }
+
     private void SaveSettings()
     {
-        if (ini == null) return;
+        if (ini == null || loadingSettings) return;
         ini.Set("ssid", txtSsid.Text.Trim());
         ini.Set("psk", txtPsk.Text);
-        ini.Set("upstream", upConn == null ? "" : upConn.Name);
+        IcsConnection sel = cmbUpstream.SelectedItem as IcsConnection;
+        string up = sel != null ? sel.Name : (upConn != null ? upConn.Name : null);
+        if (!string.IsNullOrEmpty(up)) ini.Set("upstream", up);
     }
 
     private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
     {
+        SaveSettings();
         if (!exiting && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
@@ -1695,9 +1717,20 @@ static class Program
         }
         catch { }
 
-        Directory.SetCurrentDirectory(Application.StartupPath);
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new MainForm());
+        bool createdNew;
+        using (Mutex mutex = new Mutex(true, "Local\\360WiFi3Shell_SingleInstance", out createdNew))
+        {
+            if (!createdNew)
+            {
+                MessageBox.Show("360随身WiFi 3 控制台已经在运行，请查看托盘图标。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            Directory.SetCurrentDirectory(Application.StartupPath);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainForm());
+        }
     }
 }
