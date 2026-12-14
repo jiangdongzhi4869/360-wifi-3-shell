@@ -13,3 +13,7 @@ dhcp.log
 start.log
 ics_helper.log
 WinDivert*
+
+# 运行依赖目录：允许提交
+!deps/
+!deps/**

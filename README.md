@@ -28,9 +28,9 @@ x64 ICS 助手：
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe -nologo -target:exe -platform:x64 -optimize+ -r:System.ServiceProcess.dll -out:IcsHelper64.exe IcsHelper64.cs
 ```
 
-## 运行时文件（不在仓库里）
+## 运行时文件
 
-把以下文件放到 exe 同目录：
+依赖已经放在 `deps/` 目录，编译后把 `deps/` 里的文件复制到 exe 同目录。清单与哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`。
 
 - MediaTek：`RaAPAPI.dll`、`APDefault.ini`、`HWID.ini`、`device.dat`、`LibOuiAp.dat`、`ICSDHCP.dll`、`ICSDHCP.ini`、`360APDHCPSvr.ini`
 - WinDivert 2.2.2 官方签名版：`WinDivert.dll`、`WinDivert32.sys`、`WinDivert64.sys`、`WinDivert-LICENSE.txt`
