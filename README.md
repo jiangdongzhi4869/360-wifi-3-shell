@@ -12,30 +12,13 @@
 
 ## 构建
 
-需要 .NET Framework 4.x 的 `csc.exe`。
-
-x86 主程序：
-
-```bat
-C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe -nologo -target:winexe -platform:x86 -optimize+ -r:System.ServiceProcess.dll -win32icon:360WiFi3Shell.ico -out:360WiFi3Shell.exe -win32manifest:app.manifest Program.cs AssemblyInfo.cs
-```
-
-x64 ICS 助手：
-
-```bat
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe -nologo -target:exe -platform:x64 -optimize+ -r:System.ServiceProcess.dll -out:IcsHelper64.exe IcsHelper64.cs
-```
+需要 .NET Framework 4.x。运行仓库根目录的 `build.cmd` 编译。
 
 ## 运行时文件
 
-依赖已经放在 `deps/` 目录，编译后把 `deps/` 里的文件复制到 exe 同目录。清单与哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`。
+依赖放在 `deps/`，编译后把 `deps/` 里的文件复制到 exe 同目录；网卡驱动在 `deps/driver/`。清单与哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`。
 
-- MediaTek：`RaAPAPI.dll`、`APDefault.ini`、`HWID.ini`、`device.dat`、`LibOuiAp.dat`、`ICSDHCP.dll`、`ICSDHCP.ini`、`360APDHCPSvr.ini`
-- WinDivert 2.2.2 官方签名版：`WinDivert.dll`、`WinDivert32.sys`、`WinDivert64.sys`、`WinDivert-LICENSE.txt`
-- `360WiFi3Shell.exe.config`（由 `app.config` 复制）
-- `IcsHelper64.exe`
-
-`RaAPAPI.dll` 版权归 MediaTek；WinDivert 遵循其 LGPL 许可证。本仓库只备份源码，不分发这些二进制。
+`RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。仓库为私有个人备份，不要再分发。
 
 ## 实现要点
 
