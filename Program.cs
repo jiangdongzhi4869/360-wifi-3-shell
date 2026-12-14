@@ -1,0 +1,1703 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+static class NativeAp
+{
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int MTK_AP_Init(IntPtr hWnd, IntPtr pSetting);
+
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int MTK_AP_AutoSelectAdapter();
+
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int MTK_AP_SetAPSetting(IntPtr pSetting);
+
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int MTK_AP_Run();
+
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void MTK_AP_Stop();
+
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int MTK_AP_UnInit();
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int RAAP_QueryMacTableNOT_11N(IntPtr pTable);
+    [DllImport("RaAPAPI.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int MTK_AP_WriteStaAccessInternetFlag(byte[] mac, int flag);
+    [DllImport("iphlpapi.dll")]
+    public static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+}
+
+class ApController
+{
+    private IntPtr setting = IntPtr.Zero;
+    private bool running = false;
+    private bool initialized = false;
+
+    public bool IsRunning { get { return running; } }
+    public string LastError { get; set; }
+
+    private static void WriteInt(byte[] b, int offset, int value)
+    {
+        BitConverter.GetBytes(value).CopyTo(b, offset);
+    }
+
+    private static void WriteStr(byte[] b, int offset, string value, int max)
+    {
+        byte[] a = Encoding.Default.GetBytes(value == null ? "" : value);
+        int n = Math.Min(a.Length, max - 1);
+        Array.Copy(a, 0, b, offset, n);
+    }
+
+    private static IntPtr BuildSetting(string ssid, string psk, int channel)
+    {
+        byte[] b = new byte[0x270];
+        WriteInt(b, 0x00, 0x0F);
+        WriteStr(b, 0x04, ssid, 32);
+        WriteInt(b, 0x24, channel);
+        WriteInt(b, 0x28, 9);
+        WriteStr(b, 0x2C, psk, 64);
+        b[0x70] = 0;
+        IntPtr p = Marshal.AllocHGlobal(b.Length);
+        Marshal.Copy(b, 0, p, b.Length);
+        return p;
+    }
+
+    public bool Start(string ssid, string psk, int channel, IntPtr hwnd)
+    {
+        Stop();
+        LastError = "";
+        setting = BuildSetting(ssid, psk, channel);
+
+        int rc = NativeAp.MTK_AP_Init(hwnd, setting);
+        if (rc != 1) { LastError = "MTK_AP_Init = " + rc; return false; }
+        initialized = true;
+
+        rc = NativeAp.MTK_AP_AutoSelectAdapter();
+        if (rc != 1) { LastError = "MTK_AP_AutoSelectAdapter = " + rc; return false; }
+
+        rc = NativeAp.MTK_AP_SetAPSetting(setting);
+        if (rc != 1) { LastError = "MTK_AP_SetAPSetting = " + rc; return false; }
+
+        rc = NativeAp.MTK_AP_Run();
+        // -29 means MediaTek's own ICS step failed. The AP itself is up;
+        // we share the internet with Windows ICS instead, so this is expected.
+        if (rc != 1 && rc != -29)
+        {
+            LastError = "MTK_AP_Run = " + rc;
+            return false;
+        }
+
+        running = true;
+        return true;
+    }
+
+    public void Stop()
+    {
+        if (running)
+        {
+            try { NativeAp.MTK_AP_Stop(); } catch { }
+            running = false;
+        }
+        if (initialized)
+        {
+            try { NativeAp.MTK_AP_UnInit(); } catch { }
+            initialized = false;
+        }
+        if (setting != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(setting);
+            setting = IntPtr.Zero;
+        }
+    }
+}
+
+class IcsConnection
+{
+    public string Name;
+    public string DeviceName;
+    public int Status;
+    public object Conn;
+
+    public override string ToString()
+    {
+        if (string.IsNullOrEmpty(DeviceName)) return Name;
+        return Name + "  -  " + DeviceName;
+    }
+}
+
+class IcsManager
+{
+    private dynamic sm;
+
+    public static void EnsureService(string name)
+    {
+        try
+        {
+            using (ServiceController sc = new ServiceController(name))
+            {
+                if (sc.Status != ServiceControllerStatus.Running)
+                {
+                    try { sc.Start(); } catch { }
+                    try { sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(5)); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    public IcsManager()
+    {
+        Type t = Type.GetTypeFromProgID("HNetCfg.HNetShare");
+        if (t == null) throw new Exception("HNetCfg.HNetShare 不可用");
+        sm = Activator.CreateInstance(t);
+    }
+
+    public List<IcsConnection> List()
+    {
+        List<IcsConnection> list = new List<IcsConnection>();
+        try
+        {
+            foreach (dynamic c in sm.EnumEveryConnection)
+            {
+                try
+                {
+                    dynamic p = sm.NetConnectionProps(c);
+                    IcsConnection x = new IcsConnection();
+                    x.Name = (string)p.Name;
+                    try { x.DeviceName = (string)p.DeviceName; } catch { x.DeviceName = ""; }
+                    x.Status = (int)p.Status;
+                    x.Conn = (object)c;
+                    list.Add(x);
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static void RestartServices()
+    {
+        try
+        {
+            using (ServiceController sa = new ServiceController("SharedAccess"))
+            {
+                if (sa.Status == ServiceControllerStatus.Running)
+                {
+                    sa.Stop();
+                    sa.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(8));
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            using (ServiceController ip = new ServiceController("ipnat"))
+            {
+                if (ip.Status == ServiceControllerStatus.Running)
+                {
+                    ip.Stop();
+                    ip.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(5));
+                }
+            }
+        }
+        catch { }
+        EnsureService("SharedAccess");
+        EnsureService("ipnat");
+    }
+
+    public void Enable(IcsConnection pub, IcsConnection priv)
+    {
+        EnsureService("NlaSvc");
+        EnsureService("SharedAccess");
+        EnsureService("ipnat");
+        dynamic pc = sm.INetSharingConfigurationForINetConnection(pub.Conn);
+        dynamic qc = sm.INetSharingConfigurationForINetConnection(priv.Conn);
+        bool wasEnabled = false;
+        if ((bool)pc.SharingEnabled) { pc.DisableSharing(); wasEnabled = true; }
+        if ((bool)qc.SharingEnabled) { qc.DisableSharing(); wasEnabled = true; }
+        AppLog.Write("ICS.Enable was=" + wasEnabled);
+        if (wasEnabled) Thread.Sleep(3000);
+        pc.EnableSharing(0);
+        qc.EnableSharing(1);
+        EnsureService("ipnat");
+        AppLog.Write("ICS.Enable done");
+    }
+
+    public void Disable(IcsConnection a, IcsConnection b)
+    {
+        if (a != null)
+        {
+            try
+            {
+                dynamic pc = sm.INetSharingConfigurationForINetConnection(a.Conn);
+                if ((bool)pc.SharingEnabled) pc.DisableSharing();
+            }
+            catch { }
+        }
+        if (b != null)
+        {
+            try
+            {
+                dynamic qc = sm.INetSharingConfigurationForINetConnection(b.Conn);
+                if ((bool)qc.SharingEnabled) qc.DisableSharing();
+            }
+            catch { }
+        }
+    }
+}
+
+class DhcpLease
+{
+    public string Mac;
+    public IPAddress Ip;
+    public DateTime Expires;
+    public string Host;
+}
+
+class DhcpServer
+{
+    private readonly IPAddress server;
+    private readonly IPAddress gateway;
+    private readonly IPAddress[] dns;
+    private readonly Dictionary<string, DhcpLease> leases = new Dictionary<string, DhcpLease>();
+    private readonly HashSet<string> blocked = new HashSet<string>();
+    private readonly object sync = new object();
+    private Socket sock;
+    private Socket sendSock;
+    private Thread thread;
+    private volatile bool running;
+    private int nextOctet = 2;
+
+    public DhcpServer(IPAddress server, IPAddress gateway, IPAddress[] dns)
+    {
+        this.server = server;
+        this.gateway = gateway;
+        this.dns = dns;
+    }
+
+    public void Start()
+    {
+        sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        sock.EnableBroadcast = true;
+        sock.Bind(new IPEndPoint(IPAddress.Any, 67));
+
+        running = true;
+        thread = new Thread(Loop);
+        thread.IsBackground = true;
+        thread.Start();
+        Log("DHCP started on " + sock.LocalEndPoint);
+    }
+
+    public void Stop()
+    {
+        running = false;
+        try { if (sock != null) sock.Close(); } catch { }
+        try { if (sendSock != null && sendSock != sock) sendSock.Close(); } catch { }
+        try { if (thread != null) thread.Join(1500); } catch { }
+        Log("DHCP stopped");
+    }
+
+    public List<DhcpLease> Snapshot()
+    {
+        lock (sync)
+        {
+            Cleanup();
+            return new List<DhcpLease>(leases.Values);
+        }
+    }
+
+    private static void Log(string s)
+    {
+        try
+        {
+            File.AppendAllText(Path.Combine(Application.StartupPath, "dhcp.log"),
+                DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private static uint ReadU32(byte[] b, int o)
+    {
+        return ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3];
+    }
+
+    private static ushort ReadU16(byte[] b, int o)
+    {
+        return (ushort)((b[o] << 8) | b[o + 1]);
+    }
+
+    private static byte[] U32(uint v)
+    {
+        return new byte[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v };
+    }
+
+    private static string Hex(byte[] b, int o, int n)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) { if (i > 0) sb.Append('-'); sb.Append(b[o + i].ToString("X2")); }
+        return sb.ToString();
+    }
+
+    private static byte[] GetOption(byte[] b, int len, byte code)
+    {
+        int i = 240;
+        while (i < len)
+        {
+            byte c = b[i];
+            if (c == 0) { i++; continue; }
+            if (c == 255) break;
+            if (i + 1 >= len) break;
+            int l = b[i + 1];
+            if (i + 2 + l > len) break;
+            if (c == code)
+            {
+                byte[] v = new byte[l];
+                Array.Copy(b, i + 2, v, 0, l);
+                return v;
+            }
+            i += 2 + l;
+        }
+        return null;
+    }
+
+    private static int AddOption(byte[] b, int o, byte code, byte[] value)
+    {
+        b[o++] = code;
+        b[o++] = (byte)value.Length;
+        Array.Copy(value, 0, b, o, value.Length);
+        return o + value.Length;
+    }
+
+    private void Loop()
+    {
+        byte[] buf = new byte[2048];
+        EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+        while (running)
+        {
+            try
+            {
+                int n = sock.ReceiveFrom(buf, ref remote);
+                try { Handle(buf, n); } catch (Exception ex) { Log("handle error: " + ex.Message); }
+            }
+            catch (SocketException)
+            {
+                if (!running) break;
+            }
+            catch (ObjectDisposedException) { break; }
+            catch (Exception ex) { if (running) Log("recv error: " + ex.Message); }
+        }
+    }
+
+    private void Cleanup()
+    {
+        DateTime now = DateTime.Now;
+        List<string> dead = new List<string>();
+        foreach (KeyValuePair<string, DhcpLease> kv in leases)
+            if (kv.Value.Expires < now) dead.Add(kv.Key);
+        foreach (string k in dead) leases.Remove(k);
+    }
+
+    private bool InPool(IPAddress ip)
+    {
+        byte[] a = ip.GetAddressBytes();
+        byte[] s = server.GetAddressBytes();
+        return a[0] == s[0] && a[1] == s[1] && a[2] == s[2] && a[3] >= 2 && a[3] <= 254;
+    }
+
+    private bool OwnedByOther(IPAddress ip, string mac)
+    {
+        foreach (KeyValuePair<string, DhcpLease> kv in leases)
+            if (kv.Key != mac && kv.Value.Ip.Equals(ip)) return true;
+        return false;
+    }
+
+    private DhcpLease GetOrCreate(string mac, IPAddress requested, string host)
+    {
+        lock (sync)
+        {
+            Cleanup();
+            DhcpLease cur;
+            if (leases.TryGetValue(mac, out cur))
+            {
+                if (requested != null && !requested.Equals(cur.Ip) && InPool(requested) && !OwnedByOther(requested, mac))
+                {
+                    cur.Ip = requested;
+                    Log("lease moved " + mac + " -> " + requested);
+                }
+                cur.Expires = DateTime.Now.AddHours(24);
+                if (!string.IsNullOrEmpty(host)) cur.Host = host;
+                return cur;
+            }
+
+            IPAddress ip = null;
+            if (requested != null && InPool(requested) && !OwnedByOther(requested, mac) && !blocked.Contains(requested.ToString()))
+                ip = requested;
+            if (ip == null)
+            {
+                for (int i = 0; i < 253; i++)
+                {
+                    int oct = nextOctet;
+                    nextOctet++;
+                    if (nextOctet > 254) nextOctet = 2;
+                    byte[] cand = server.GetAddressBytes();
+                    cand[3] = (byte)oct;
+                    IPAddress test = new IPAddress(cand);
+                    if (blocked.Contains(test.ToString()) || OwnedByOther(test, mac)) continue;
+                    ip = test;
+                    break;
+                }
+            }
+            if (ip == null) return null;
+
+            DhcpLease lease = new DhcpLease();
+            lease.Mac = mac;
+            lease.Ip = ip;
+            lease.Expires = DateTime.Now.AddHours(24);
+            lease.Host = host == null ? "" : host;
+            leases[mac] = lease;
+            Log("lease " + mac + " -> " + ip + " host=" + lease.Host);
+            return lease;
+        }
+    }
+
+    private void Remove(string mac)
+    {
+        lock (sync)
+        {
+            DhcpLease l;
+            if (leases.TryGetValue(mac, out l))
+            {
+                leases.Remove(mac);
+                Log("release " + mac + " " + l.Ip);
+            }
+        }
+    }
+
+    private void Handle(byte[] b, int len)
+    {
+        if (len < 240 || b[0] != 1) return;
+        int hlen = b[2];
+        if (hlen < 1 || hlen > 16) return;
+        string mac = Hex(b, 28, hlen);
+        byte[] mt = GetOption(b, len, 53);
+        if (mt == null || mt.Length != 1) return;
+        byte msg = mt[0];
+
+        IPAddress requested = null;
+        byte[] ipOpt = GetOption(b, len, 50);
+        if (ipOpt != null && ipOpt.Length == 4) requested = new IPAddress(ipOpt);
+        if (requested == null)
+        {
+            uint ci = ReadU32(b, 12);
+            if (ci != 0) requested = new IPAddress(U32(ci));
+        }
+        string host = "";
+        byte[] hostOpt = GetOption(b, len, 12);
+        if (hostOpt != null && hostOpt.Length > 0)
+        {
+            try { host = Encoding.UTF8.GetString(hostOpt).Trim('\0', ' '); } catch { }
+        }
+
+        Log("msg " + msg + " " + mac + " requested=" + (requested == null ? "-" : requested.ToString()) + " host=" + host);
+
+        if (msg == 1)
+        {
+            DhcpLease offer = GetOrCreate(mac, requested, host);
+            if (offer != null) Send(b, 2, offer.Ip, false);
+            return;
+        }
+        if (msg == 3)
+        {
+            DhcpLease ack = GetOrCreate(mac, requested, host);
+            if (ack != null) Send(b, 5, ack.Ip, false);
+            else { Log("nak " + mac + " requested " + requested); Send(b, 6, IPAddress.Any, true); }
+            return;
+        }
+        if (msg == 4)
+        {
+            if (requested != null)
+            {
+                blocked.Add(requested.ToString());
+                Remove(mac);
+                Log("decline " + mac + " " + requested);
+            }
+            return;
+        }
+        if (msg == 7) { Remove(mac); return; }
+        if (msg == 8) { Send(b, 5, IPAddress.Any, false); return; }
+    }
+
+    private void EnsureSendSocket()
+    {
+        if (sendSock != null) return;
+        try
+        {
+            Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            s.EnableBroadcast = true;
+            s.Bind(new IPEndPoint(server, 67));
+            sendSock = s;
+            Log("send socket bound " + server);
+        }
+        catch (Exception ex)
+        {
+            Log("send socket bind failed: " + ex.Message + ", will retry");
+        }
+    }
+
+    private void Send(byte[] req, byte msgType, IPAddress yiaddr, bool broadcast)
+    {
+        EnsureSendSocket();
+        byte[] rep = new byte[576];
+        Array.Copy(req, 0, rep, 0, 240);
+        rep[0] = 2;
+        Array.Clear(rep, 12, 4);
+        byte[] y = yiaddr.GetAddressBytes();
+        Array.Copy(y, 0, rep, 16, 4);
+        Array.Copy(server.GetAddressBytes(), 0, rep, 20, 4);
+
+        int o = 240;
+        o = AddOption(rep, o, 53, new byte[] { msgType });
+        o = AddOption(rep, o, 54, server.GetAddressBytes());
+        if (msgType != 6)
+        {
+            o = AddOption(rep, o, 51, U32(86400));
+            o = AddOption(rep, o, 58, U32(43200));
+            o = AddOption(rep, o, 59, U32(75600));
+            o = AddOption(rep, o, 1, new byte[] { 255, 255, 255, 0 });
+            o = AddOption(rep, o, 3, gateway.GetAddressBytes());
+            o = AddOption(rep, o, 28, new byte[] { 192, 168, 137, 255 });
+            List<byte> dnsBytes = new List<byte>();
+            foreach (IPAddress d in dns)
+                if (!d.Equals(IPAddress.Any)) dnsBytes.AddRange(d.GetAddressBytes());
+            if (dnsBytes.Count > 0) o = AddOption(rep, o, 6, dnsBytes.ToArray());
+        }
+        rep[o++] = 255;
+        int outLen = Math.Max(300, o);
+        byte[] outBuf = new byte[outLen];
+        Array.Copy(rep, outBuf, o);
+
+        IPAddress dst;
+        int port = 68;
+        uint gi = ReadU32(req, 24);
+        if (gi != 0) { dst = new IPAddress(U32(gi)); port = 67; }
+        else if (broadcast || (ReadU16(req, 10) & 0x8000) != 0 || ReadU32(req, 12) == 0)
+            dst = IPAddress.Broadcast;
+        else
+        {
+            byte[] ci = new byte[4];
+            Array.Copy(req, 12, ci, 0, 4);
+            dst = new IPAddress(ci);
+        }
+
+        try { (sendSock != null ? sendSock : sock).SendTo(outBuf, new IPEndPoint(dst, port)); }
+        catch (Exception ex) { Log("send error: " + ex.Message); }
+    }
+}
+
+class NetMeter
+{
+    [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+    private static extern IntPtr WinDivertOpen(string filter, int layer, short priority, ulong flags);
+    [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+    private static extern bool WinDivertRecv(IntPtr handle, byte[] packet, uint packetLen, out uint recvLen, IntPtr addr);
+    [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
+    private static extern bool WinDivertClose(IntPtr handle);
+
+    private class Counters
+    {
+        public long Up;
+        public long Down;
+    }
+
+    private readonly object sync = new object();
+    private readonly Dictionary<string, Counters> net = new Dictionary<string, Counters>();
+    private readonly Dictionary<string, Counters> forward = new Dictionary<string, Counters>();
+    private IntPtr hNet = IntPtr.Zero;
+    private IntPtr hFwd = IntPtr.Zero;
+    private Thread tNet;
+    private Thread tFwd;
+    private volatile bool running;
+
+    public string Error = "";
+    public bool Available { get { return hNet != IntPtr.Zero || hFwd != IntPtr.Zero; } }
+
+    public void Start()
+    {
+        hNet = WinDivertOpen("ip", 0, 0, 1);
+        if (hNet == (IntPtr)(-1)) { Error = "WinDivert network: " + Marshal.GetLastWin32Error(); hNet = IntPtr.Zero; }
+        hFwd = WinDivertOpen("ip", 1, 0, 1);
+        if (hFwd == (IntPtr)(-1)) { Error += " forward: " + Marshal.GetLastWin32Error(); hFwd = IntPtr.Zero; }
+        running = true;
+        if (hNet != IntPtr.Zero) { tNet = new Thread(delegate() { Loop(hNet, net); }); tNet.IsBackground = true; tNet.Start(); }
+        if (hFwd != IntPtr.Zero) { tFwd = new Thread(delegate() { Loop(hFwd, forward); }); tFwd.IsBackground = true; tFwd.Start(); }
+    }
+
+    public void Stop()
+    {
+        running = false;
+        try { if (hNet != IntPtr.Zero) WinDivertClose(hNet); } catch { }
+        try { if (hFwd != IntPtr.Zero) WinDivertClose(hFwd); } catch { }
+        hNet = IntPtr.Zero; hFwd = IntPtr.Zero;
+    }
+
+    private static bool IsClient(byte[] p, int o)
+    {
+        return p[o] == 192 && p[o + 1] == 168 && p[o + 2] == 137 && p[o + 3] >= 2 && p[o + 3] <= 254;
+    }
+
+    private void Loop(IntPtr handle, Dictionary<string, Counters> table)
+    {
+        byte[] buf = new byte[65535];
+        IntPtr addr = Marshal.AllocHGlobal(64);
+        try
+        {
+            while (running)
+            {
+                uint len;
+                if (!WinDivertRecv(handle, buf, (uint)buf.Length, out len, addr)) break;
+                if (len < 20 || (buf[0] >> 4) != 4) continue;
+                int ihl = (buf[0] & 0x0F) * 4;
+                if (ihl < 20 || len < ihl) continue;
+                int total = (buf[2] << 8) | buf[3];
+                if (total <= 0) continue;
+                bool sc = IsClient(buf, 12);
+                bool dc = IsClient(buf, 16);
+                if (sc == dc) continue;
+                string ip = sc
+                    ? buf[12] + "." + buf[13] + "." + buf[14] + "." + buf[15]
+                    : buf[16] + "." + buf[17] + "." + buf[18] + "." + buf[19];
+                lock (sync)
+                {
+                    Counters c;
+                    if (!table.TryGetValue(ip, out c)) { c = new Counters(); table[ip] = c; }
+                    if (sc) c.Up += total; else c.Down += total;
+                }
+            }
+        }
+        catch { }
+        finally { Marshal.FreeHGlobal(addr); }
+    }
+
+    public Dictionary<string, long[]> Snapshot()
+    {
+        Dictionary<string, long[]> result = new Dictionary<string, long[]>();
+        lock (sync)
+        {
+            bool useFwd = false;
+            foreach (Counters c in forward.Values) if (c.Up > 0 || c.Down > 0) { useFwd = true; break; }
+            Dictionary<string, Counters> src = useFwd ? forward : net;
+            foreach (KeyValuePair<string, Counters> kv in src)
+                result[kv.Key] = new long[] { kv.Value.Up, kv.Value.Down };
+        }
+        return result;
+    }
+}
+
+class IniFile
+{
+    private readonly string path;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetPrivateProfileString(string section, string key, string def, StringBuilder retVal, int size, string filePath);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern long WritePrivateProfileString(string section, string key, string val, string filePath);
+
+    public IniFile(string path) { this.path = path; }
+
+    public string Get(string key, string def)
+    {
+        StringBuilder sb = new StringBuilder(2048);
+        GetPrivateProfileString("settings", key, def, sb, sb.Capacity, path);
+        return sb.ToString();
+    }
+
+    public void Set(string key, string val)
+    {
+        WritePrivateProfileString("settings", key, val == null ? "" : val, path);
+    }
+}
+
+static class AppLog
+{
+    public static void Write(string s)
+    {
+        try
+        {
+            File.AppendAllText(Path.Combine(Application.StartupPath, "start.log"),
+                DateTime.Now.ToString("HH:mm:ss.fff ") + s + "\r\n");
+        }
+        catch { }
+    }
+}
+
+class DeviceInfo
+{
+    public string Mac;
+    public string Ip;
+    public string Name;
+    public string Status;
+    public int Rssi;
+    public double Up;
+    public double Down;
+}
+
+class MainForm : Form
+{
+    private readonly ApController ap = new ApController();
+    private IcsManager ics;
+    private DhcpServer dhcp;
+    private List<IcsConnection> connections = new List<IcsConnection>();
+    private IcsConnection apConn;
+    private IcsConnection upConn;
+    private bool running;
+    private bool icsReady;
+    private bool busy;
+    private volatile bool starting;
+    private bool exiting;
+    private IniFile ini;
+
+    private TextBox txtSsid;
+    private TextBox txtPsk;
+    private CheckBox chkShow;
+    private ComboBox cmbUpstream;
+    private Button btnToggle;
+    private Label lblStatus;
+    private Label lblInfo;
+    private NotifyIcon tray;
+    private ContextMenuStrip trayMenu;
+    private ListView lvDevices;
+    private CheckBox chkConfirm;
+    private Button btnAllow;
+    private Button btnDeny;
+    private NetMeter meter;
+    private System.Windows.Forms.Timer deviceTimer;
+    private readonly Dictionary<string, DeviceInfo> devices = new Dictionary<string, DeviceInfo>();
+    private readonly Dictionary<string, long[]> lastTraffic = new Dictionary<string, long[]>();
+    private DateTime lastTrafficTime = DateTime.Now;
+    private readonly HashSet<string> allowedMacs = new HashSet<string>();
+    private readonly HashSet<string> deniedMacs = new HashSet<string>();
+    private readonly HashSet<string> pendingMacs = new HashSet<string>();
+    private readonly Dictionary<string, string> blockRules = new Dictionary<string, string>();
+
+    public MainForm()
+    {
+        Text = "360随身WiFi 3 控制台";
+        Font = new Font("Microsoft YaHei UI", 9F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        ClientSize = new Size(620, 560);
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+        catch { Icon = SystemIcons.Application; }
+
+        Label lblSsid = new Label();
+        lblSsid.Text = "SSID";
+        lblSsid.SetBounds(18, 22, 60, 24);
+        Controls.Add(lblSsid);
+
+        txtSsid = new TextBox();
+        txtSsid.SetBounds(88, 19, 480, 26);
+        txtSsid.Text = "360WiFi-3";
+        Controls.Add(txtSsid);
+
+        Label lblPsk = new Label();
+        lblPsk.Text = "密码";
+        lblPsk.SetBounds(18, 60, 60, 24);
+        Controls.Add(lblPsk);
+
+        txtPsk = new TextBox();
+        txtPsk.SetBounds(88, 57, 380, 26);
+        txtPsk.UseSystemPasswordChar = true;
+        txtPsk.Text = "12345678";
+        Controls.Add(txtPsk);
+
+        chkShow = new CheckBox();
+        chkShow.Text = "显示";
+        chkShow.SetBounds(480, 58, 80, 24);
+        chkShow.CheckedChanged += new EventHandler(chkShow_CheckedChanged);
+        Controls.Add(chkShow);
+
+        Label lblUp = new Label();
+        lblUp.Text = "上行网卡";
+        lblUp.SetBounds(18, 98, 70, 24);
+        Controls.Add(lblUp);
+
+        cmbUpstream = new ComboBox();
+        cmbUpstream.DropDownStyle = ComboBoxStyle.DropDownList;
+        cmbUpstream.SetBounds(88, 95, 480, 26);
+        Controls.Add(cmbUpstream);
+
+        btnToggle = new Button();
+        btnToggle.Text = "开启热点";
+        btnToggle.SetBounds(88, 145, 150, 40);
+        btnToggle.Click += new EventHandler(btnToggle_Click);
+        Controls.Add(btnToggle);
+
+        lblStatus = new Label();
+        lblStatus.Text = "已关闭";
+        lblStatus.SetBounds(18, 205, 430, 26);
+        lblStatus.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        lblStatus.ForeColor = Color.DimGray;
+        Controls.Add(lblStatus);
+
+        lblInfo = new Label();
+        lblInfo.Text = "请插入 360 随身WiFi 3";
+        lblInfo.SetBounds(18, 235, 580, 44);
+        lblInfo.ForeColor = Color.Gray;
+        Controls.Add(lblInfo);
+
+        chkConfirm = new CheckBox();
+        chkConfirm.Text = "新设备连接需确认";
+        chkConfirm.SetBounds(260, 148, 200, 24);
+        chkConfirm.CheckedChanged += new EventHandler(chkConfirm_CheckedChanged);
+        Controls.Add(chkConfirm);
+
+        Label lblDevices = new Label();
+        lblDevices.Text = "已连接的手机";
+        lblDevices.SetBounds(18, 278, 200, 24);
+        lblDevices.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        Controls.Add(lblDevices);
+
+        lvDevices = new ListView();
+        lvDevices.SetBounds(18, 305, 584, 190);
+        lvDevices.View = View.Details;
+        lvDevices.FullRowSelect = true;
+        lvDevices.GridLines = true;
+        lvDevices.Columns.Add("设备 (IP)", 200);
+        lvDevices.Columns.Add("MAC", 125);
+        lvDevices.Columns.Add("信号", 55);
+        lvDevices.Columns.Add("上传", 75);
+        lvDevices.Columns.Add("下载", 75);
+        lvDevices.Columns.Add("状态", 55);
+        Controls.Add(lvDevices);
+
+        btnAllow = new Button();
+        btnAllow.Text = "允许选中";
+        btnAllow.SetBounds(18, 505, 110, 32);
+        btnAllow.Click += new EventHandler(btnAllow_Click);
+        Controls.Add(btnAllow);
+
+        btnDeny = new Button();
+        btnDeny.Text = "禁止选中";
+        btnDeny.SetBounds(140, 505, 110, 32);
+        btnDeny.Click += new EventHandler(btnDeny_Click);
+        Controls.Add(btnDeny);
+
+        trayMenu = new ContextMenuStrip();
+        trayMenu.Items.Add("显示主界面", null, new EventHandler(trayShow_Click));
+        trayMenu.Items.Add("开启热点", null, new EventHandler(trayStart_Click));
+        trayMenu.Items.Add("关闭热点", null, new EventHandler(trayStop_Click));
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("退出", null, new EventHandler(trayExit_Click));
+
+        tray = new NotifyIcon();
+        tray.Text = "360随身WiFi 3";
+        tray.Icon = Icon != null ? Icon : SystemIcons.Information;
+        tray.ContextMenuStrip = trayMenu;
+        tray.Visible = true;
+        tray.DoubleClick += new EventHandler(trayShow_Click);
+
+        FormClosing += new FormClosingEventHandler(MainForm_FormClosing);
+        Load += new EventHandler(MainForm_Load);
+    }
+
+    private void MainForm_Load(object sender, EventArgs e)
+    {
+        ini = new IniFile(Path.Combine(Application.StartupPath, "settings.ini"));
+        txtSsid.Text = ini.Get("ssid", "360WiFi-3");
+        txtPsk.Text = ini.Get("psk", "12345678");
+        chkConfirm.Checked = ini.Get("confirm", "0") == "1";
+        LoadMacSet("allowed", allowedMacs);
+        LoadMacSet("denied", deniedMacs);
+        deviceTimer = new System.Windows.Forms.Timer();
+        deviceTimer.Interval = 1000;
+        deviceTimer.Tick += new EventHandler(deviceTimer_Tick);
+        ReloadConnections();
+    }
+
+    private void ReloadConnections()
+    {
+        try
+        {
+            IcsManager.EnsureService("NlaSvc");
+            IcsManager.EnsureService("SharedAccess");
+            ics = new IcsManager();
+            connections = ics.List();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "读取网络连接失败：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        apConn = FindApConnection(connections);
+        cmbUpstream.Items.Clear();
+        foreach (IcsConnection c in connections)
+        {
+            if (c == apConn) continue;
+            if (IsVirtual(c)) continue;
+            cmbUpstream.Items.Add(c);
+        }
+
+        string savedUp = ini.Get("upstream", "");
+        int selected = -1;
+        for (int i = 0; i < cmbUpstream.Items.Count; i++)
+        {
+            IcsConnection c = (IcsConnection)cmbUpstream.Items[i];
+            if (c.Name == savedUp) { selected = i; break; }
+        }
+        if (selected < 0)
+        {
+            IcsConnection def = FindDefaultUpstream(connections, apConn);
+            if (def != null)
+            {
+                for (int i = 0; i < cmbUpstream.Items.Count; i++)
+                {
+                    if ((IcsConnection)cmbUpstream.Items[i] == def) { selected = i; break; }
+                }
+            }
+        }
+        if (selected >= 0) cmbUpstream.SelectedIndex = selected;
+
+        if (apConn == null) lblInfo.Text = "未找到 802.11n USB Wireless LAN Card（360随身WiFi 3）";
+        else lblInfo.Text = "热点网卡：" + apConn.Name;
+    }
+
+    private static IcsConnection FindApConnection(List<IcsConnection> list)
+    {
+        foreach (IcsConnection c in list)
+        {
+            if (!string.IsNullOrEmpty(c.DeviceName) &&
+                c.DeviceName.IndexOf("802.11n USB Wireless LAN Card", StringComparison.OrdinalIgnoreCase) >= 0)
+                return c;
+        }
+        foreach (IcsConnection c in list)
+        {
+            if (c.Name == "WLAN 2") return c;
+        }
+        return null;
+    }
+
+    private static IcsConnection FindDefaultUpstream(List<IcsConnection> list, IcsConnection ap)
+    {
+        foreach (IcsConnection c in list)
+        {
+            if (c == ap || c.Status != 2) continue;
+            if (IsVirtual(c)) continue;
+            if (!string.IsNullOrEmpty(c.DeviceName) &&
+                c.DeviceName.IndexOf("Intel(R) Wi-Fi", StringComparison.OrdinalIgnoreCase) >= 0)
+                return c;
+        }
+        foreach (IcsConnection c in list)
+        {
+            if (c == ap || c.Status != 2) continue;
+            if (IsVirtual(c)) continue;
+            if (!string.IsNullOrEmpty(c.DeviceName) &&
+                c.DeviceName.IndexOf("Ethernet", StringComparison.OrdinalIgnoreCase) >= 0)
+                return c;
+        }
+        foreach (IcsConnection c in list)
+        {
+            if (c == ap || c.Status != 2) continue;
+            if (!IsVirtual(c)) return c;
+        }
+        return null;
+    }
+
+    private static bool IsVirtual(IcsConnection c)
+    {
+        string d = (c.DeviceName == null ? "" : c.DeviceName).ToLowerInvariant();
+        string n = (c.Name == null ? "" : c.Name).ToLowerInvariant();
+        if (d.IndexOf("virtualbox") >= 0 || d.IndexOf("hyper-v") >= 0 || d.IndexOf("tailscale") >= 0 ||
+            d.IndexOf("wan miniport") >= 0 || d.IndexOf("virtual") >= 0)
+            return true;
+        if (n.IndexOf("tailscale") >= 0 || n.IndexOf("vethernet") >= 0) return true;
+        return false;
+    }
+
+    private void chkShow_CheckedChanged(object sender, EventArgs e)
+    {
+        txtPsk.UseSystemPasswordChar = !chkShow.Checked;
+    }
+
+    private void btnToggle_Click(object sender, EventArgs e)
+    {
+        if (running) StopHotspot();
+        else StartHotspot();
+    }
+
+    private void StartHotspot()
+    {
+        if (busy) return;
+        string ssid = txtSsid.Text.Trim();
+        string psk = txtPsk.Text;
+        if (ssid.Length < 1 || ssid.Length > 32)
+        {
+            MessageBox.Show(this, "SSID 长度需要 1-32 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (psk.Length < 8 || psk.Length > 63)
+        {
+            MessageBox.Show(this, "WPA2 密码长度需要 8-63 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        ReloadConnections();
+        if (apConn == null)
+        {
+            MessageBox.Show(this, "没有找到 360随身WiFi 3 网卡，请检查设备是否插入、驱动是否安装。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        upConn = cmbUpstream.SelectedItem as IcsConnection;
+        if (upConn == null)
+        {
+            MessageBox.Show(this, "请选择上行网卡（连接互联网的那张）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        IntPtr hwnd = Handle;
+        starting = true;
+        SetBusy(true, "启动中...");
+
+        Thread t = new Thread(delegate() { DoStartAp(ssid, psk, hwnd); });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void DoStartAp(string ssid, string psk, IntPtr hwnd)
+    {
+        AppLog.Write("DoStartAp begin");
+        string error = null;
+        try
+        {
+            if (!ap.Start(ssid, psk, 6, hwnd)) error = "热点启动失败：" + ap.LastError;
+            AppLog.Write("ap.Start done error=" + (error == null ? "" : error));
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+        }
+
+        if (exiting)
+        {
+            try { ap.Stop(); } catch { }
+            starting = false;
+            return;
+        }
+
+        try
+        {
+            BeginInvoke(new Action(delegate() { OnApStarted(ssid, error); }));
+        }
+        catch { starting = false; }
+    }
+
+    private static IPAddress[] GetUpstreamDns(string upstreamName)
+    {
+        List<IPAddress> list = new List<IPAddress>();
+        try
+        {
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.Name != upstreamName && ni.Description != upstreamName) continue;
+                foreach (IPAddress d in ni.GetIPProperties().DnsAddresses)
+                    if (d.AddressFamily == AddressFamily.InterNetwork && !list.Contains(d)) list.Add(d);
+            }
+        }
+        catch { }
+        IPAddress pub1 = IPAddress.Parse("223.5.5.5");
+        IPAddress pub2 = IPAddress.Parse("119.29.29.29");
+        if (!list.Contains(pub1)) list.Add(pub1);
+        if (!list.Contains(pub2)) list.Add(pub2);
+        return list.ToArray();
+    }
+
+    private static bool IcsDnsWorks()
+    {
+        try
+        {
+            byte[] q = new byte[] {
+                0x12,0x34,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+                3,(byte)'w',(byte)'w',(byte)'w',7,(byte)'b',(byte)'a',(byte)'i',(byte)'d',(byte)'u',3,(byte)'c',(byte)'o',(byte)'m',0,
+                0x00,0x01,0x00,0x01
+            };
+            using (UdpClient u = new UdpClient())
+            {
+                u.Client.ReceiveTimeout = 2500;
+                u.Send(q, q.Length, new IPEndPoint(IPAddress.Parse("192.168.137.1"), 53));
+                IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                byte[] r = u.Receive(ref ep);
+                return r != null && r.Length > 12;
+            }
+        }
+        catch { return false; }
+    }
+
+    private void StartIcsRetry()
+    {
+        Thread t = new Thread(delegate()
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                Thread.Sleep(15000);
+                if (!running || icsReady) return;
+                AppLog.Write("ICS retry " + (i + 1));
+                if (RunIcsHelper("enable"))
+                {
+                    icsReady = true;
+                    AppLog.Write("ICS retry OK");
+                    return;
+                }
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private bool RunIcsHelper(string action)
+    {
+        try
+        {
+            string exe = Path.Combine(Application.StartupPath, "IcsHelper64.exe");
+            if (!File.Exists(exe))
+            {
+                AppLog.Write("IcsHelper64.exe missing");
+                return false;
+            }
+            string up = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
+            string ap = apConn == null ? "WLAN 2" : apConn.Name;
+            ProcessStartInfo psi = new ProcessStartInfo(exe,
+                action + " \"" + up + "\" \"" + ap + "\"");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            Process p = Process.Start(psi);
+            if (p == null) return false;
+            p.WaitForExit(60000);
+            if (!p.HasExited)
+            {
+                try { p.Kill(); } catch { }
+                AppLog.Write("IcsHelper timeout");
+                return false;
+            }
+            AppLog.Write("IcsHelper " + action + " exit=" + p.ExitCode);
+            return p.ExitCode == 0;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("IcsHelper exception " + ex.Message);
+            return false;
+        }
+    }
+
+    private void OnApStarted(string ssid, string error)
+    {
+        AppLog.Write("OnApStarted error=" + (error == null ? "" : error));
+        starting = false;
+        if (exiting)
+        {
+            try { ap.Stop(); } catch { }
+            return;
+        }
+        if (error != null)
+        {
+            try { ap.Stop(); } catch { }
+            running = false;
+            SetBusy(false, "启动失败");
+            lblStatus.ForeColor = Color.Firebrick;
+            MessageBox.Show(this, error, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        try
+        {
+            string upName = upConn.Name;
+            Thread.Sleep(3000);
+            AppLog.Write("IcsHelper enable");
+            icsReady = RunIcsHelper("enable");
+            if (!icsReady)
+            {
+                AppLog.Write("IcsHelper failed, will retry");
+            }
+            try
+            {
+                dhcp = new DhcpServer(
+                    IPAddress.Parse("192.168.137.1"),
+                    IPAddress.Parse("192.168.137.1"),
+                    GetUpstreamDns(upName));
+                dhcp.Start();
+                AppLog.Write("DHCP started");
+            }
+            catch { dhcp = null; }
+        }
+        catch (Exception ex)
+        {
+            try { ap.Stop(); } catch { }
+            running = false;
+            SetBusy(false, "共享失败");
+            lblStatus.ForeColor = Color.Firebrick;
+            MessageBox.Show(this, "启用网络共享失败：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        running = true;
+        if (!icsReady) StartIcsRetry();
+        lastTraffic.Clear();
+        lastTrafficTime = DateTime.Now;
+        try { meter = new NetMeter(); meter.Start(); }
+        catch { meter = null; }
+        if (deviceTimer != null) deviceTimer.Start();
+        SetBusy(false, "已开启");
+        lblStatus.ForeColor = Color.SeaGreen;
+        lblInfo.Text = string.Format("SSID：{0}    热点 IP：192.168.137.1    上行：{1}", ssid, upConn.Name);
+        btnToggle.Text = "关闭热点";
+        SaveSettings();
+        tray.ShowBalloonTip(2000, "360随身WiFi 3", "热点已开启：" + ssid, ToolTipIcon.Info);
+    }
+
+    private void StopHotspot()
+    {
+        if (busy) return;
+        SetBusy(true, "正在关闭...");
+        if (dhcp != null) { dhcp.Stop(); dhcp = null; }
+        if (meter != null) { meter.Stop(); meter = null; }
+        if (deviceTimer != null) deviceTimer.Stop();
+        UnblockAll();
+        pendingMacs.Clear();
+        RunIcsHelper("disable");
+        string error = null;
+        try
+        {
+            ics.Disable(upConn, apConn);
+            ap.Stop();
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            try { ap.Stop(); } catch { }
+        }
+
+        running = false;
+        icsReady = false;
+        SetBusy(false, error == null ? "已关闭" : "关闭时出错");
+        lblStatus.ForeColor = error == null ? Color.DimGray : Color.Firebrick;
+        lblInfo.Text = apConn == null ? "请插入 360 随身WiFi 3" : "热点网卡：" + apConn.Name;
+        btnToggle.Text = "开启热点";
+        if (error != null)
+            MessageBox.Show(this, "关闭时出错：" + error, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private void StopHotspotSync()
+    {
+        if (dhcp != null) { dhcp.Stop(); dhcp = null; }
+        if (meter != null) { meter.Stop(); meter = null; }
+        if (deviceTimer != null) deviceTimer.Stop();
+        UnblockAll();
+        pendingMacs.Clear();
+        RunIcsHelper("disable");
+        try
+        {
+            if (ics != null && upConn != null && apConn != null) ics.Disable(upConn, apConn);
+        }
+        catch { }
+        try { ap.Stop(); } catch { }
+        running = false;
+        icsReady = false;
+    }
+
+    private void LoadMacSet(string key, HashSet<string> set)
+    {
+        set.Clear();
+        string s = ini == null ? "" : ini.Get(key, "");
+        foreach (string part in s.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string m = part.Trim().ToUpperInvariant();
+            if (m.Length == 17) set.Add(m);
+        }
+    }
+
+    private void SaveMacSet(string key, HashSet<string> set)
+    {
+        if (ini == null) return;
+        ini.Set(key, string.Join(",", new List<string>(set).ToArray()));
+    }
+
+    private void chkConfirm_CheckedChanged(object sender, EventArgs e)
+    {
+        if (ini != null) ini.Set("confirm", chkConfirm.Checked ? "1" : "0");
+    }
+
+    private static string MacText(byte[] b, int off)
+    {
+        return string.Format("{0:X2}-{1:X2}-{2:X2}-{3:X2}-{4:X2}-{5:X2}",
+            b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5]);
+    }
+
+    private static byte[] MacBytes(string mac)
+    {
+        string[] p = mac.Split('-');
+        byte[] b = new byte[6];
+        for (int i = 0; i < 6 && i < p.Length; i++) byte.TryParse(p[i], System.Globalization.NumberStyles.HexNumber, null, out b[i]);
+        return b;
+    }
+
+    private static string FormatRate(double bytesPerSec)
+    {
+        if (bytesPerSec < 1024) return ((int)bytesPerSec) + " B/s";
+        if (bytesPerSec < 1024 * 1024) return (bytesPerSec / 1024.0).ToString("0.0") + " KB/s";
+        return (bytesPerSec / 1024.0 / 1024.0).ToString("0.00") + " MB/s";
+    }
+
+    private List<DeviceInfo> ReadMacTable()
+    {
+        List<DeviceInfo> list = new List<DeviceInfo>();
+        byte[] buf = new byte[0x10000];
+        IntPtr p = Marshal.AllocHGlobal(buf.Length);
+        try
+        {
+            Array.Clear(buf, 0, buf.Length);
+            int rc = NativeAp.RAAP_QueryMacTableNOT_11N(p);
+            if (rc != 1) return list;
+            Marshal.Copy(p, buf, 0, buf.Length);
+            int num = BitConverter.ToInt32(buf, 0);
+            if (num < 0 || num > 64) return list;
+            for (int i = 0; i < num; i++)
+            {
+                int off = 4 + i * 12;
+                bool zero = true;
+                for (int j = 0; j < 6; j++) if (buf[off + j] != 0) { zero = false; break; }
+                if (zero) continue;
+                DeviceInfo d = new DeviceInfo();
+                d.Mac = MacText(buf, off);
+                int r = (sbyte)buf[off + 9];
+                if (r == 0) r = (sbyte)buf[off + 10];
+                d.Rssi = r;
+                list.Add(d);
+            }
+        }
+        catch { }
+        finally { Marshal.FreeHGlobal(p); }
+        return list;
+    }
+
+    private Dictionary<string, string> ReadArp()
+    {
+        Dictionary<string, string> map = new Dictionary<string, string>();
+        int size = 0;
+        try
+        {
+            NativeAp.GetIpNetTable(IntPtr.Zero, ref size, false);
+            if (size <= 0) return map;
+            IntPtr p = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (NativeAp.GetIpNetTable(p, ref size, false) != 0) return map;
+                int n = Marshal.ReadInt32(p);
+                for (int i = 0; i < n; i++)
+                {
+                    int row = (int)p + 4 + i * 24;
+                    int len = Marshal.ReadInt32((IntPtr)(row + 4));
+                    if (len != 6) continue;
+                    byte[] mac = new byte[6];
+                    for (int j = 0; j < 6; j++) mac[j] = Marshal.ReadByte((IntPtr)(row + 8 + j));
+                    uint addr = (uint)Marshal.ReadInt32((IntPtr)(row + 16));
+                    IPAddress ip = new IPAddress((long)addr);
+                    byte[] a = ip.GetAddressBytes();
+                    if (a[0] != 192 || a[1] != 168 || a[2] != 137) continue;
+                    string m = MacText(mac, 0);
+                    if (!map.ContainsKey(m)) map[m] = ip.ToString();
+                }
+            }
+            finally { Marshal.FreeHGlobal(p); }
+        }
+        catch { }
+        return map;
+    }
+
+    private void deviceTimer_Tick(object sender, EventArgs e)
+    {
+        if (!running) return;
+        try { RefreshDevices(); } catch { }
+    }
+
+    private void RefreshDevices()
+    {
+        List<DeviceInfo> list = ReadMacTable();
+        Dictionary<string, string> arp = ReadArp();
+        Dictionary<string, long[]> traffic = (meter != null && meter.Available) ? meter.Snapshot() : new Dictionary<string, long[]>();
+        DateTime now = DateTime.Now;
+        double sec = Math.Max(0.2, (now - lastTrafficTime).TotalSeconds);
+
+        foreach (DeviceInfo d in list)
+        {
+            string ip;
+            if (arp.TryGetValue(d.Mac, out ip)) d.Ip = ip;
+            long[] cur;
+            if (d.Ip != null && traffic.TryGetValue(d.Ip, out cur))
+            {
+                long[] prev;
+                if (lastTraffic.TryGetValue(d.Ip, out prev))
+                {
+                    d.Up = Math.Max(0, cur[0] - prev[0]) / sec;
+                    d.Down = Math.Max(0, cur[1] - prev[1]) / sec;
+                }
+            }
+            d.Name = string.IsNullOrEmpty(d.Ip) ? "手机 " + d.Mac.Substring(12) : "手机 " + d.Ip.Substring(d.Ip.LastIndexOf('.') + 1);
+            if (allowedMacs.Contains(d.Mac)) d.Status = "已允许";
+            else if (deniedMacs.Contains(d.Mac)) d.Status = "已禁止";
+            else if (chkConfirm.Checked) d.Status = "待确认";
+            else d.Status = "已允许";
+            devices[d.Mac] = d;
+        }
+
+        lastTraffic.Clear();
+        foreach (KeyValuePair<string, long[]> kv in traffic) lastTraffic[kv.Key] = kv.Value;
+        lastTrafficTime = now;
+
+        UpdateDeviceList(list);
+        if (chkConfirm.Checked) CheckNewDevices(list);
+    }
+
+    private void UpdateDeviceList(List<DeviceInfo> list)
+    {
+        string sel = null;
+        if (lvDevices.SelectedItems.Count > 0) sel = (string)lvDevices.SelectedItems[0].Tag;
+        lvDevices.BeginUpdate();
+        lvDevices.Items.Clear();
+        foreach (DeviceInfo d in list)
+        {
+            ListViewItem it = new ListViewItem(d.Name + "  (" + (string.IsNullOrEmpty(d.Ip) ? "-" : d.Ip) + ")");
+            it.SubItems.Add(d.Mac);
+            it.SubItems.Add(d.Rssi == 0 || d.Rssi <= -100 ? "-" : d.Rssi + " dBm");
+            it.SubItems.Add(FormatRate(d.Up));
+            it.SubItems.Add(FormatRate(d.Down));
+            it.SubItems.Add(d.Status);
+            it.Tag = d.Mac;
+            lvDevices.Items.Add(it);
+            if (sel == d.Mac) it.Selected = true;
+        }
+        lvDevices.EndUpdate();
+    }
+
+    private void CheckNewDevices(List<DeviceInfo> list)
+    {
+        foreach (DeviceInfo d in list)
+        {
+            if (allowedMacs.Contains(d.Mac) || deniedMacs.Contains(d.Mac)) continue;
+            if (d.Ip == null || pendingMacs.Contains(d.Mac)) continue;
+            pendingMacs.Add(d.Mac);
+            d.Status = "待确认";
+            BlockDevice(d.Mac, d.Ip);
+            string mac = d.Mac;
+            string ip = d.Ip;
+            string name = d.Name;
+            BeginInvoke(new Action(delegate()
+            {
+                DialogResult r = MessageBox.Show(this,
+                    "新设备请求连接：\n\n" + name + "\nIP：" + (ip == null ? "获取中" : ip) + "\nMAC：" + mac +
+                    "\n\n允许它上网吗？",
+                    "主人确认连接", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r == DialogResult.Yes) AllowDevice(mac, ip);
+                else DenyDevice(mac, ip);
+            }));
+        }
+    }
+
+    private void AllowDevice(string mac, string ip)
+    {
+        pendingMacs.Remove(mac);
+        allowedMacs.Add(mac); deniedMacs.Remove(mac);
+        SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
+        UnblockDevice(mac);
+        SetAccessFlag(mac, 1);
+        string m = mac;
+        BeginInvoke(new Action(delegate() { RefreshDevices(); }));
+    }
+
+    private void DenyDevice(string mac, string ip)
+    {
+        pendingMacs.Remove(mac);
+        deniedMacs.Add(mac); allowedMacs.Remove(mac);
+        SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
+        BlockDevice(mac, ip);
+        SetAccessFlag(mac, 0);
+        string m = mac;
+        BeginInvoke(new Action(delegate() { RefreshDevices(); }));
+    }
+
+    private void SetAccessFlag(string mac, int flag)
+    {
+        try { NativeAp.MTK_AP_WriteStaAccessInternetFlag(MacBytes(mac), flag); } catch { }
+    }
+
+    private void RunNetsh(string args)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("netsh.exe", args);
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            Process p = Process.Start(psi);
+            if (p != null) p.WaitForExit(3000);
+        }
+        catch { }
+    }
+
+    private void BlockDevice(string mac, string ip)
+    {
+        if (string.IsNullOrEmpty(ip)) return;
+        string rule = "360WiFiBlock_" + mac.Replace("-", "");
+        blockRules[mac] = rule;
+        RunNetsh("advfirewall firewall delete rule name=\"" + rule + "\"");
+        RunNetsh("advfirewall firewall add rule name=\"" + rule + "\" dir=in action=block remoteip=" + ip + " profile=any");
+        RunNetsh("advfirewall firewall add rule name=\"" + rule + "\" dir=out action=block remoteip=" + ip + " profile=any");
+    }
+
+    private void UnblockDevice(string mac)
+    {
+        string rule;
+        if (blockRules.TryGetValue(mac, out rule))
+        {
+            RunNetsh("advfirewall firewall delete rule name=\"" + rule + "\"");
+            blockRules.Remove(mac);
+        }
+    }
+
+    private void UnblockAll()
+    {
+        foreach (string mac in new List<string>(blockRules.Keys)) UnblockDevice(mac);
+    }
+
+    private void btnAllow_Click(object sender, EventArgs e)
+    {
+        if (lvDevices.SelectedItems.Count == 0) return;
+        string mac = (string)lvDevices.SelectedItems[0].Tag;
+        DeviceInfo d;
+        string ip = devices.TryGetValue(mac, out d) ? d.Ip : null;
+        AllowDevice(mac, ip);
+    }
+
+    private void btnDeny_Click(object sender, EventArgs e)
+    {
+        if (lvDevices.SelectedItems.Count == 0) return;
+        string mac = (string)lvDevices.SelectedItems[0].Tag;
+        DeviceInfo d;
+        string ip = devices.TryGetValue(mac, out d) ? d.Ip : null;
+        DenyDevice(mac, ip);
+    }
+
+    private void SetBusy(bool value, string status)
+    {
+        busy = value;
+        txtSsid.Enabled = !value;
+        txtPsk.Enabled = !value;
+        chkShow.Enabled = !value;
+        cmbUpstream.Enabled = !value;
+        btnToggle.Enabled = !value;
+        lblStatus.Text = status;
+    }
+
+    private void SaveSettings()
+    {
+        if (ini == null) return;
+        ini.Set("ssid", txtSsid.Text.Trim());
+        ini.Set("psk", txtPsk.Text);
+        ini.Set("upstream", upConn == null ? "" : upConn.Name);
+    }
+
+    private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
+    {
+        if (!exiting && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            tray.ShowBalloonTip(1500, "360随身WiFi 3", "已最小化到托盘，热点保持运行", ToolTipIcon.Info);
+            return;
+        }
+        if (starting)
+        {
+            int t0 = Environment.TickCount;
+            while (starting && unchecked(Environment.TickCount - t0) < 20000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(50);
+            }
+        }
+        if (running) StopHotspotSync();
+        if (tray != null) tray.Visible = false;
+    }
+
+    private void trayShow_Click(object sender, EventArgs e)
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private void trayStart_Click(object sender, EventArgs e)
+    {
+        if (!running) StartHotspot();
+    }
+
+    private void trayStop_Click(object sender, EventArgs e)
+    {
+        if (running) StopHotspot();
+    }
+
+    private void trayExit_Click(object sender, EventArgs e)
+    {
+        exiting = true;
+        Close();
+    }
+}
+
+static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        try
+        {
+            WindowsPrincipal principal = new WindowsPrincipal(WindowsIdentity.GetCurrent());
+            if (!principal.IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = Application.ExecutablePath,
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    });
+                }
+                catch { }
+                return;
+            }
+        }
+        catch { }
+
+        Directory.SetCurrentDirectory(Application.StartupPath);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new MainForm());
+    }
+}

@@ -1,0 +1,15 @@
+# build outputs and runtime binaries (not source)
+*.exe
+*.dll
+*.sys
+*.pdb
+*.log
+obj/
+bin/
+
+# local runtime settings / diagnostics
+settings.ini
+dhcp.log
+start.log
+ics_helper.log
+WinDivert*
