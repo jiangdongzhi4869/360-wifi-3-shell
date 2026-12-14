@@ -6,6 +6,7 @@
 *.log
 obj/
 bin/
+/360WiFi3Shell.exe.config
 
 # local runtime settings / diagnostics
 settings.ini
