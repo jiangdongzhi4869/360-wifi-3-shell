@@ -1078,6 +1078,7 @@ class MainForm : Form
         }
         SaveSettings();
 
+        CancelIcsHelper();
         ReloadConnections();
         if (apConn == null)
         {
@@ -1260,6 +1261,11 @@ class MainForm : Form
 
     private bool RunIcsHelper(string action, int timeoutMs)
     {
+        return RunIcsHelper(action, null, null, timeoutMs);
+    }
+
+    private bool RunIcsHelper(string action, string upName, string apName, int timeoutMs)
+    {
         lock (icsLock)
         {
             try
@@ -1270,8 +1276,8 @@ class MainForm : Form
                     AppLog.Write("IcsHelper64.exe missing");
                     return false;
                 }
-                string up = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
-                string ap = apConn == null ? "WLAN 2" : apConn.Name;
+                string up = string.IsNullOrEmpty(upName) ? (upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name) : upName;
+                string ap = string.IsNullOrEmpty(apName) ? (apConn == null ? "WLAN 2" : apConn.Name) : apName;
                 ProcessStartInfo psi = new ProcessStartInfo(exe,
                     action + " \"" + up + "\" \"" + ap + "\"");
                 psi.CreateNoWindow = true;
@@ -1357,35 +1363,51 @@ class MainForm : Form
         BeginIcsSetup(gen);
     }
 
+    private void StartIcsDisable(string upName, string apName, int gen)
+    {
+        Thread t = new Thread(delegate()
+        {
+            if (gen != icsGeneration) { AppLog.Write("ICS disable skipped (superseded)"); return; }
+            int a = Environment.TickCount;
+            bool ok = RunIcsHelper("disable", upName, apName, 15000);
+            AppLog.Write("ICS disable async ok=" + ok + " ms=" + unchecked(Environment.TickCount - a));
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
     private void StopHotspot()
     {
         if (busy) return;
+        int t0 = Environment.TickCount;
         SetBusy(true, "正在关闭...");
         CancelIcsHelper();
-        icsGeneration++;
+        int gen = ++icsGeneration;
         if (dhcp != null) { dhcp.Stop(); dhcp = null; }
+        AppLog.Write("Stop: dhcp " + unchecked(Environment.TickCount - t0));
         if (meter != null) { meter.Stop(); meter = null; }
         if (deviceTimer != null) deviceTimer.Stop();
         UnblockAll();
         pendingMacs.Clear();
-        RunIcsHelper("disable", 15000);
+        AppLog.Write("Stop: aux " + unchecked(Environment.TickCount - t0));
         string error = null;
-        try
-        {
-            ics.Disable(upConn, apConn);
-            ap.Stop();
-        }
+        try { ap.Stop(); }
         catch (Exception ex)
         {
             error = ex.Message;
             try { ap.Stop(); } catch { }
         }
+        AppLog.Write("Stop: ap.Stop " + unchecked(Environment.TickCount - t0));
+        string upName = upConn == null ? ini.Get("upstream", "WLAN") : upConn.Name;
+        string apName = apConn == null ? "WLAN 2" : apConn.Name;
+        StartIcsDisable(upName, apName, gen);
 
         running = false;
         SetBusy(false, error == null ? "已关闭" : "关闭时出错");
         lblStatus.ForeColor = error == null ? Color.DimGray : Color.Firebrick;
         lblInfo.Text = apConn == null ? "请插入 360 随身WiFi 3" : "热点网卡：" + apConn.Name;
         btnToggle.Text = "开启热点";
+        AppLog.Write("Stop: ui " + unchecked(Environment.TickCount - t0));
         if (error != null)
             MessageBox.Show(this, "关闭时出错：" + error, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
