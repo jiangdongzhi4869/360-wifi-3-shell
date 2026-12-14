@@ -77,5 +77,6 @@ copy /Y app.config 360WiFi3Shell.exe.config
 - 共享使用 Windows ICS：由 64 位 `IcsHelper64.exe` 配置并自检 DNS。共享已是启用状态时跳过停用重配，DNS 改为轮询等待，不再靠重启服务重试。
 - AP 启动后先启动内置 DHCP，ICS 配置在后台线程完成后才把状态切为“已开启”（期间界面保持“启动中...”）；关闭时等 AP 停止和 ICS 停用全部完成后才显示“已关闭”。
 - DHCP 由壳内置 UDP 服务负责（`192.168.137.2-254`，网关/DNS `192.168.137.1` + 上游 DNS）。
+- 启动时自动创建防火墙放行规则 `360WiFi3Shell_DHCP`（UDP 67）和 `360WiFi3Shell_DNS`（UDP 53），不依赖旧版 360AP 留下的规则。
 - 每台设备上下行由 WinDivert 在热点网卡按 IP 统计。
 - 主人确认：新 MAC 先加 `netsh advfirewall` 阻断规则，弹窗允许后删除规则并写白名单。

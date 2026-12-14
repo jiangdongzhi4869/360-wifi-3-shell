@@ -948,6 +948,17 @@ class MainForm : Form
         ReloadConnections();
         loadingSettings = false;
         try { NativeAp.SendMessage(txtPsk.Handle, 0x1501, (IntPtr)1, "留空=无密码"); } catch { }
+        Thread fw = new Thread(delegate() { EnsureFirewallRules(); });
+        fw.IsBackground = true;
+        fw.Start();
+    }
+
+    private void EnsureFirewallRules()
+    {
+        RunNetsh("advfirewall firewall delete rule name=\"360WiFi3Shell_DHCP\"");
+        RunNetsh("advfirewall firewall add rule name=\"360WiFi3Shell_DHCP\" dir=in action=allow protocol=UDP localport=67 profile=any");
+        RunNetsh("advfirewall firewall delete rule name=\"360WiFi3Shell_DNS\"");
+        RunNetsh("advfirewall firewall add rule name=\"360WiFi3Shell_DNS\" dir=in action=allow protocol=UDP localport=53 profile=any");
     }
 
     private void ReloadConnections()
