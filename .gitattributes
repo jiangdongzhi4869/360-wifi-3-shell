@@ -1,1 +1,3 @@
 deps/** -text
+deps/device.dat -diff
+deps/LibOuiAp.dat -diff
