@@ -12,15 +12,61 @@
 
 ## 构建
 
-需要 .NET Framework 4.x，仓库根目录的 [build.cmd](build.cmd)：
+### 环境
+
+- Windows 10/11 x64
+- .NET Framework 4.x（系统自带 `csc.exe`）
+- 不需要 Visual Studio、NuGet 或额外 SDK
+
+### 一键构建
+
+在仓库根目录运行：
 
 ```bat
 build.cmd
 ```
 
+生成（都在仓库根目录）：
+
+- `360WiFi3Shell.exe`：x86 主程序
+- `IcsHelper64.exe`：x64 ICS 助手
+- `360WiFi3Shell.exe.config`：由 `app.config` 复制
+
+`build.cmd` 的步骤：
+
+1. 用 `%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe` 编译 `Program.cs` + `AssemblyInfo.cs`，生成 x86 WinForms 程序，嵌入 `app.manifest` 和 `360WiFi3Shell.ico`。
+2. 用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译 `IcsHelper64.cs`，生成 x64 控制台助手。
+3. 复制 `app.config` 为 `360WiFi3Shell.exe.config`。
+
+### 手动构建（与 build.cmd 等价）
+
+```bat
+%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe -nologo -target:winexe -platform:x86 -optimize+ -r:System.ServiceProcess.dll -win32icon:360WiFi3Shell.ico -out:360WiFi3Shell.exe -win32manifest:app.manifest Program.cs AssemblyInfo.cs
+%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe -nologo -target:exe -platform:x64 -optimize+ -r:System.ServiceProcess.dll -out:IcsHelper64.exe IcsHelper64.cs
+copy /Y app.config 360WiFi3Shell.exe.config
+```
+
+### 组装运行目录
+
+1. 新建一个空目录作为运行目录（不要在源码目录里直接运行）。
+2. 复制构建生成的 `360WiFi3Shell.exe`。
+3. 把 `deps\` 根目录下的运行文件复制到该目录（`deps\driver\` 是驱动，不需要复制进运行目录）。
+4. 如果修改并重新编译过 `IcsHelper64.cs`，用新生成的 `IcsHelper64.exe` 覆盖旧文件。
+5. `settings.ini` 不需要复制，首次运行会自动生成。
+
+### 安装驱动
+
+1. 以管理员身份运行 `deps\driver\7603U_1.5.39.193.exe`（实机验证：`mtkwlux 10.0.2.79`）。
+2. 备用：`deps\driver\mtk_drv_win7_x64_10_0_2_52.zip`（旧版，未在本机实测）。
+3. 设备管理器出现 `802.11n USB Wireless LAN Card` 表示驱动就绪。
+
+### 运行
+
+以管理员身份运行 `360WiFi3Shell.exe`（`app.manifest` 会自动请求 UAC）。
+
 ## 运行时文件
 
-依赖放在 `deps/`，编译后把 `deps/` 里的文件复制到 exe 同目录；网卡驱动在 `deps/driver/`。清单与哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`。
+依赖放在 `deps/`，说明和哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`；驱动在 `deps/driver/`。
 
 `RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。仓库为私有个人备份，不要再分发。
 
