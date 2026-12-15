@@ -25,6 +25,12 @@ class IcsHelper64
     {
         try
         {
+            FileInfo fi = new FileInfo(logPath);
+            if (fi.Exists && fi.Length > 1024 * 1024)
+            {
+                File.Copy(logPath, logPath + ".old", true);
+                File.WriteAllText(logPath, "");
+            }
             File.AppendAllText(logPath, DateTime.Now.ToString("HH:mm:ss.fff ") + s + "\r\n", Encoding.UTF8);
         }
         catch { }

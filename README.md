@@ -79,7 +79,7 @@ copy /Y app.config 360WiFi3Shell.exe.config
 - DHCP 由壳内置 UDP 服务负责（`192.168.137.2-254`，网关/DNS `192.168.137.1` + 上游 DNS）。
 - 启动时自动创建防火墙放行规则 `360WiFi3Shell_DHCP`（UDP 67）和 `360WiFi3Shell_DNS`（UDP 53），不依赖旧版 360AP 留下的规则。
 - 每台设备上下行由 WinDivert 在热点网卡按 IP 统计。
-- 主人确认：新 MAC 先加 `netsh advfirewall` 阻断规则，弹窗允许后删除规则并写白名单。
+- 主人确认：启用后 DHCP 只给白名单 MAC 分配地址；新设备先由 `MTK_AP_WriteStaAccessInternetFlag` 和 `netsh advfirewall` 阻断，弹窗允许后才分配 IP 并放行。
 
 ## 许可证
 

@@ -27,5 +27,5 @@ copy /Y app.config 360WiFi3Shell.exe.config >nul
 
 echo.
 echo Build OK: 360WiFi3Shell.exe + IcsHelper64.exe
-echo Copy runtime files (see runtime\README.md) next to the exe.
+echo Copy runtime files (see deps\README.md) next to the exe.
 endlocal

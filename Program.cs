@@ -58,8 +58,9 @@ class ApController
 
     private static void WriteStr(byte[] b, int offset, string value, int max)
     {
-        byte[] a = Encoding.Default.GetBytes(value == null ? "" : value);
-        int n = Math.Min(a.Length, max - 1);
+        // SSID and WPA passphrase are UTF-8 on the wire (lengths are validated by the caller).
+        byte[] a = Encoding.UTF8.GetBytes(value == null ? "" : value);
+        int n = Math.Min(a.Length, max);
         Array.Copy(a, 0, b, offset, n);
     }
 
@@ -194,54 +195,6 @@ class IcsManager
         return list;
     }
 
-    public static void RestartServices()
-    {
-        try
-        {
-            using (ServiceController sa = new ServiceController("SharedAccess"))
-            {
-                if (sa.Status == ServiceControllerStatus.Running)
-                {
-                    sa.Stop();
-                    sa.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(8));
-                }
-            }
-        }
-        catch { }
-        try
-        {
-            using (ServiceController ip = new ServiceController("ipnat"))
-            {
-                if (ip.Status == ServiceControllerStatus.Running)
-                {
-                    ip.Stop();
-                    ip.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(5));
-                }
-            }
-        }
-        catch { }
-        EnsureService("SharedAccess");
-        EnsureService("ipnat");
-    }
-
-    public void Enable(IcsConnection pub, IcsConnection priv)
-    {
-        EnsureService("NlaSvc");
-        EnsureService("SharedAccess");
-        EnsureService("ipnat");
-        dynamic pc = sm.INetSharingConfigurationForINetConnection(pub.Conn);
-        dynamic qc = sm.INetSharingConfigurationForINetConnection(priv.Conn);
-        bool wasEnabled = false;
-        if ((bool)pc.SharingEnabled) { pc.DisableSharing(); wasEnabled = true; }
-        if ((bool)qc.SharingEnabled) { qc.DisableSharing(); wasEnabled = true; }
-        AppLog.Write("ICS.Enable was=" + wasEnabled);
-        if (wasEnabled) Thread.Sleep(3000);
-        pc.EnableSharing(0);
-        qc.EnableSharing(1);
-        EnsureService("ipnat");
-        AppLog.Write("ICS.Enable done");
-    }
-
     public void Disable(IcsConnection a, IcsConnection b)
     {
         if (a != null)
@@ -278,14 +231,20 @@ class DhcpServer
     private readonly IPAddress server;
     private readonly IPAddress gateway;
     private readonly IPAddress[] dns;
+    private static readonly TimeSpan BlockDuration = TimeSpan.FromMinutes(10);
+    private const int MaxDeclinesPerWindow = 3;
     private readonly Dictionary<string, DhcpLease> leases = new Dictionary<string, DhcpLease>();
-    private readonly HashSet<string> blocked = new HashSet<string>();
+    private readonly Dictionary<string, DateTime> blocked = new Dictionary<string, DateTime>();
+    private readonly Dictionary<string, List<DateTime>> declineHistory = new Dictionary<string, List<DateTime>>();
     private readonly object sync = new object();
     private Socket sock;
     private Socket sendSock;
     private Thread thread;
     private volatile bool running;
     private int nextOctet = 2;
+
+    // Set by the UI: returns false for devices still pending confirmation or denied.
+    public Func<string, bool> Authorized;
 
     public DhcpServer(IPAddress server, IPAddress gateway, IPAddress[] dns)
     {
@@ -330,7 +289,9 @@ class DhcpServer
     {
         try
         {
-            File.AppendAllText(Path.Combine(Application.StartupPath, "dhcp.log"),
+            string path = Path.Combine(Application.StartupPath, "dhcp.log");
+            AppLog.RotateIfNeeded(path);
+            File.AppendAllText(path,
                 DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8);
         }
         catch { }
@@ -415,6 +376,23 @@ class DhcpServer
         foreach (KeyValuePair<string, DhcpLease> kv in leases)
             if (kv.Value.Expires < now) dead.Add(kv.Key);
         foreach (string k in dead) leases.Remove(k);
+        dead.Clear();
+        foreach (KeyValuePair<string, DateTime> kv in blocked)
+            if (kv.Value <= now) dead.Add(kv.Key);
+        foreach (string k in dead) blocked.Remove(k);
+        List<string> emptyDecline = new List<string>();
+        foreach (KeyValuePair<string, List<DateTime>> kv in declineHistory)
+        {
+            List<DateTime> times = kv.Value;
+            times.RemoveAll(delegate(DateTime t) { return now - t > BlockDuration; });
+            if (times.Count == 0) emptyDecline.Add(kv.Key);
+        }
+        foreach (string k in emptyDecline) declineHistory.Remove(k);
+    }
+
+    private bool IsBlocked(IPAddress ip)
+    {
+        return ip != null && blocked.ContainsKey(ip.ToString());
     }
 
     private bool InPool(IPAddress ip)
@@ -433,6 +411,8 @@ class DhcpServer
 
     private DhcpLease GetOrCreate(string mac, IPAddress requested, string host)
     {
+        Func<string, bool> auth = Authorized;
+        if (auth != null && !auth(mac)) return null;
         lock (sync)
         {
             Cleanup();
@@ -450,7 +430,7 @@ class DhcpServer
             }
 
             IPAddress ip = null;
-            if (requested != null && InPool(requested) && !OwnedByOther(requested, mac) && !blocked.Contains(requested.ToString()))
+            if (requested != null && InPool(requested) && !OwnedByOther(requested, mac) && !IsBlocked(requested))
                 ip = requested;
             if (ip == null)
             {
@@ -462,7 +442,7 @@ class DhcpServer
                     byte[] cand = server.GetAddressBytes();
                     cand[3] = (byte)oct;
                     IPAddress test = new IPAddress(cand);
-                    if (blocked.Contains(test.ToString()) || OwnedByOther(test, mac)) continue;
+                    if (IsBlocked(test) || OwnedByOther(test, mac)) continue;
                     ip = test;
                     break;
                 }
@@ -535,12 +515,31 @@ class DhcpServer
         }
         if (msg == 4)
         {
+            bool accepted = false;
             if (requested != null)
             {
-                blocked.Add(requested.ToString());
-                Remove(mac);
-                Log("decline " + mac + " " + requested);
+                DateTime now = DateTime.Now;
+                lock (sync)
+                {
+                    Cleanup();
+                    DhcpLease l;
+                    // Only honor DECLINE for an IP this MAC actually holds, and rate-limit it.
+                    if (leases.TryGetValue(mac, out l) && l.Ip.Equals(requested) && InPool(requested))
+                    {
+                        List<DateTime> hist;
+                        if (!declineHistory.TryGetValue(mac, out hist)) { hist = new List<DateTime>(); declineHistory[mac] = hist; }
+                        if (hist.Count < MaxDeclinesPerWindow)
+                        {
+                            blocked[requested.ToString()] = now + BlockDuration;
+                            hist.Add(now);
+                            leases.Remove(mac);
+                            accepted = true;
+                        }
+                    }
+                }
             }
+            if (accepted) Log("decline " + mac + " " + requested + " blocked");
+            else Log("decline ignored " + mac + " " + requested);
             return;
         }
         if (msg == 7) { Remove(mac); return; }
@@ -669,7 +668,8 @@ class NetMeter
     private void Loop(IntPtr handle, Dictionary<string, Counters> table)
     {
         byte[] buf = new byte[65535];
-        IntPtr addr = Marshal.AllocHGlobal(64);
+        // WinDivert 2.x WINDIVERT_ADDRESS is 80 bytes; leave headroom.
+        IntPtr addr = Marshal.AllocHGlobal(128);
         try
         {
             while (running)
@@ -741,11 +741,27 @@ class IniFile
 
 static class AppLog
 {
+    public static void RotateIfNeeded(string path)
+    {
+        try
+        {
+            FileInfo fi = new FileInfo(path);
+            if (fi.Exists && fi.Length > 1024 * 1024)
+            {
+                File.Copy(path, path + ".old", true);
+                File.WriteAllText(path, "");
+            }
+        }
+        catch { }
+    }
+
     public static void Write(string s)
     {
         try
         {
-            File.AppendAllText(Path.Combine(Application.StartupPath, "start.log"),
+            string path = Path.Combine(Application.StartupPath, "start.log");
+            RotateIfNeeded(path);
+            File.AppendAllText(path,
                 DateTime.Now.ToString("HH:mm:ss.fff ") + s + "\r\n");
         }
         catch { }
@@ -773,6 +789,7 @@ class MainForm : Form
     private IcsConnection upConn;
     private bool running;
     private bool busy;
+    private volatile bool confirmRequired;
     private bool loadingSettings;
     private volatile bool starting;
     private bool exiting;
@@ -940,6 +957,7 @@ class MainForm : Form
         txtSsid.Text = ini.Get("ssid", "360WiFi-3");
         txtPsk.Text = ini.Get("psk", "12345678");
         chkConfirm.Checked = ini.Get("confirm", "0") == "1";
+        confirmRequired = chkConfirm.Checked;
         LoadMacSet("allowed", allowedMacs);
         LoadMacSet("denied", deniedMacs);
         deviceTimer = new System.Windows.Forms.Timer();
@@ -1077,14 +1095,14 @@ class MainForm : Form
         if (busy) return;
         string ssid = txtSsid.Text.Trim();
         string psk = txtPsk.Text;
-        if (ssid.Length < 1 || ssid.Length > 32)
+        if (ssid.Length < 1 || Encoding.UTF8.GetByteCount(ssid) > 32)
         {
-            MessageBox.Show(this, "SSID 长度需要 1-32 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "SSID 长度需要 1-32 字节（UTF-8，约 10 个汉字以内）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (psk.Length > 0 && (psk.Length < 8 || psk.Length > 63))
+        if (psk.Length > 0 && (psk.Length < 8 || psk.Length > 63 || Encoding.UTF8.GetByteCount(psk) > 63))
         {
-            MessageBox.Show(this, "密码留空表示无密码；有密码时长度需要 8-63 个字符", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "密码留空表示无密码；有密码时长度需要 8-63 个字符（UTF-8 不超过 63 字节）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         SaveSettings();
@@ -1317,6 +1335,7 @@ class MainForm : Form
                 IPAddress.Parse("192.168.137.1"),
                 IPAddress.Parse("192.168.137.1"),
                 GetUpstreamDns(upName));
+            dhcp.Authorized = IsAllowedForDhcp;
             dhcp.Start();
             AppLog.Write("DHCP started");
         }
@@ -1393,11 +1412,7 @@ class MainForm : Form
         int t0 = Environment.TickCount;
         string error = null;
         try { ap.Stop(); }
-        catch (Exception ex)
-        {
-            error = ex.Message;
-            try { ap.Stop(); } catch { }
-        }
+        catch (Exception ex) { error = ex.Message; }
         AppLog.Write("Stop: ap.Stop " + unchecked(Environment.TickCount - t0));
         bool ok = RunIcsHelper("disable", upName, apName, 30000);
         AppLog.Write("Stop: ics disable ok=" + ok + " total=" + unchecked(Environment.TickCount - t0));
@@ -1456,7 +1471,18 @@ class MainForm : Form
 
     private void chkConfirm_CheckedChanged(object sender, EventArgs e)
     {
+        confirmRequired = chkConfirm.Checked;
         if (ini != null) ini.Set("confirm", chkConfirm.Checked ? "1" : "0");
+    }
+
+    private bool IsAllowedForDhcp(string mac)
+    {
+        lock (allowedMacs)
+        {
+            if (deniedMacs.Contains(mac)) return false;
+            if (!confirmRequired) return true;
+            return allowedMacs.Contains(mac);
+        }
     }
 
     private static string MacText(byte[] b, int off)
@@ -1574,7 +1600,7 @@ class MainForm : Form
                     d.Down = Math.Max(0, cur[1] - prev[1]) / sec;
                 }
             }
-            d.Name = string.IsNullOrEmpty(d.Ip) ? "手机 " + d.Mac.Substring(12) : "手机 " + d.Ip.Substring(d.Ip.LastIndexOf('.') + 1);
+            d.Name = string.IsNullOrEmpty(d.Ip) ? "手机 " + d.Mac.Substring(15) : "手机 " + d.Ip.Substring(d.Ip.LastIndexOf('.') + 1);
             if (allowedMacs.Contains(d.Mac)) d.Status = "已允许";
             else if (deniedMacs.Contains(d.Mac)) d.Status = "已禁止";
             else if (chkConfirm.Checked) d.Status = "待确认";
@@ -1616,17 +1642,20 @@ class MainForm : Form
         foreach (DeviceInfo d in list)
         {
             if (allowedMacs.Contains(d.Mac) || deniedMacs.Contains(d.Mac)) continue;
-            if (d.Ip == null || pendingMacs.Contains(d.Mac)) continue;
+            if (pendingMacs.Contains(d.Mac)) continue;
             pendingMacs.Add(d.Mac);
             d.Status = "待确认";
-            BlockDevice(d.Mac, d.Ip);
+            // Block at the driver level first, then keep DHCP from leasing an address
+            // (DhcpServer.Authorized rejects unconfirmed MACs) and keep the IP rule as fallback.
+            SetAccessFlag(d.Mac, 0);
+            if (d.Ip != null) BlockDevice(d.Mac, d.Ip);
             string mac = d.Mac;
             string ip = d.Ip;
             string name = d.Name;
             BeginInvoke(new Action(delegate()
             {
                 DialogResult r = MessageBox.Show(this,
-                    "新设备请求连接：\n\n" + name + "\nIP：" + (ip == null ? "获取中" : ip) + "\nMAC：" + mac +
+                    "新设备请求连接：\n\n" + name + "\nIP：" + (ip == null ? "未分配（允许后自动获取）" : ip) + "\nMAC：" + mac +
                     "\n\n允许它上网吗？",
                     "主人确认连接", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (r == DialogResult.Yes) AllowDevice(mac, ip);
@@ -1638,10 +1667,14 @@ class MainForm : Form
     private void AllowDevice(string mac, string ip)
     {
         pendingMacs.Remove(mac);
-        allowedMacs.Add(mac); deniedMacs.Remove(mac);
-        SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
+        lock (allowedMacs)
+        {
+            allowedMacs.Add(mac); deniedMacs.Remove(mac);
+            SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
+        }
         UnblockDevice(mac);
         SetAccessFlag(mac, 1);
+        AppLog.Write("device allowed " + mac);
         string m = mac;
         BeginInvoke(new Action(delegate() { RefreshDevices(); }));
     }
@@ -1649,10 +1682,14 @@ class MainForm : Form
     private void DenyDevice(string mac, string ip)
     {
         pendingMacs.Remove(mac);
-        deniedMacs.Add(mac); allowedMacs.Remove(mac);
-        SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
+        lock (allowedMacs)
+        {
+            deniedMacs.Add(mac); allowedMacs.Remove(mac);
+            SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
+        }
         BlockDevice(mac, ip);
         SetAccessFlag(mac, 0);
+        AppLog.Write("device denied " + mac);
         string m = mac;
         BeginInvoke(new Action(delegate() { RefreshDevices(); }));
     }
