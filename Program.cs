@@ -60,7 +60,7 @@ class ApController
     {
         // SSID and WPA passphrase are UTF-8 on the wire (lengths are validated by the caller).
         byte[] a = Encoding.UTF8.GetBytes(value == null ? "" : value);
-        int n = Math.Min(a.Length, max);
+        int n = Math.Min(a.Length, max - 1);
         Array.Copy(a, 0, b, offset, n);
     }
 
@@ -231,7 +231,7 @@ class DhcpServer
     private readonly IPAddress server;
     private readonly IPAddress gateway;
     private readonly IPAddress[] dns;
-    private static readonly TimeSpan BlockDuration = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan BlockDuration = TimeSpan.FromMinutes(30);
     private const int MaxDeclinesPerWindow = 3;
     private readonly Dictionary<string, DhcpLease> leases = new Dictionary<string, DhcpLease>();
     private readonly Dictionary<string, DateTime> blocked = new Dictionary<string, DateTime>();
@@ -1095,15 +1095,19 @@ class MainForm : Form
         if (busy) return;
         string ssid = txtSsid.Text.Trim();
         string psk = txtPsk.Text;
-        if (ssid.Length < 1 || Encoding.UTF8.GetByteCount(ssid) > 32)
+        if (ssid.Length < 1 || Encoding.UTF8.GetByteCount(ssid) > 31)
         {
-            MessageBox.Show(this, "SSID 长度需要 1-32 字节（UTF-8，约 10 个汉字以内）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "SSID 长度需要 1-31 字节（UTF-8，中文按 3 字节计）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (psk.Length > 0 && (psk.Length < 8 || psk.Length > 63 || Encoding.UTF8.GetByteCount(psk) > 63))
+        if (psk.Length > 0)
         {
-            MessageBox.Show(this, "密码留空表示无密码；有密码时长度需要 8-63 个字符（UTF-8 不超过 63 字节）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
+            int pskBytes = Encoding.UTF8.GetByteCount(psk);
+            if (pskBytes < 8 || pskBytes > 63)
+            {
+                MessageBox.Show(this, "密码留空表示无密码；密码需要 8-63 字节（UTF-8，中文按 3 字节计）", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
         }
         SaveSettings();
 
@@ -1707,9 +1711,14 @@ class MainForm : Form
             psi.CreateNoWindow = true;
             psi.UseShellExecute = false;
             Process p = Process.Start(psi);
-            if (p != null) p.WaitForExit(3000);
+            if (p == null) { AppLog.Write("netsh start failed: " + args); return; }
+            if (!p.WaitForExit(3000))
+            {
+                try { p.Kill(); } catch { }
+                AppLog.Write("netsh timeout: " + args);
+            }
         }
-        catch { }
+        catch (Exception ex) { AppLog.Write("netsh error: " + ex.Message + " :: " + args); }
     }
 
     private void BlockDevice(string mac, string ip)
