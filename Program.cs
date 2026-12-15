@@ -1033,6 +1033,73 @@ class DeviceInfo
     public double Down;
 }
 
+class ConfirmDialog : Form
+{
+    private int secondsLeft;
+    private Label lblCount;
+    private System.Windows.Forms.Timer timer;
+
+    public ConfirmDialog(string name, string ip, string mac, int seconds)
+    {
+        secondsLeft = seconds;
+        Text = "主人确认连接";
+        Font = new Font("Microsoft YaHei UI", 9.5F);
+        ClientSize = new Size(440, 235);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        TopMost = true;
+
+        Label lblMsg = new Label();
+        lblMsg.Text = "新设备请求连接：\n\n" + name + "\nIP：" + (string.IsNullOrEmpty(ip) ? "未分配（允许后自动获取）" : ip) + "\nMAC：" + mac + "\n\n允许它上网吗？";
+        lblMsg.SetBounds(20, 14, 400, 116);
+        Controls.Add(lblMsg);
+
+        lblCount = new Label();
+        lblCount.SetBounds(20, 134, 400, 28);
+        lblCount.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        lblCount.ForeColor = Color.Firebrick;
+        lblCount.TextAlign = ContentAlignment.MiddleCenter;
+        lblCount.Text = secondsLeft + " 秒内未确认将自动禁止";
+        Controls.Add(lblCount);
+
+        Button btnAllow = new Button();
+        btnAllow.Text = "允许";
+        btnAllow.SetBounds(100, 176, 100, 36);
+        btnAllow.DialogResult = DialogResult.Yes;
+        Controls.Add(btnAllow);
+
+        Button btnDeny = new Button();
+        btnDeny.Text = "禁止";
+        btnDeny.SetBounds(240, 176, 100, 36);
+        btnDeny.DialogResult = DialogResult.No;
+        Controls.Add(btnDeny);
+        CancelButton = btnDeny;
+
+        DialogResult = DialogResult.No;
+        timer = new System.Windows.Forms.Timer();
+        timer.Interval = 1000;
+        timer.Tick += new EventHandler(timer_Tick);
+        Shown += new EventHandler(delegate(object s, EventArgs e) { timer.Start(); });
+        FormClosed += new FormClosedEventHandler(delegate(object s, FormClosedEventArgs e) { timer.Stop(); timer.Dispose(); });
+    }
+
+    private void timer_Tick(object sender, EventArgs e)
+    {
+        secondsLeft--;
+        if (secondsLeft <= 0)
+        {
+            timer.Stop();
+            DialogResult = DialogResult.No;
+            Close();
+            return;
+        }
+        lblCount.Text = secondsLeft + " 秒内未确认将自动禁止";
+    }
+}
+
 class MainForm : Form
 {
     private readonly ApController ap = new ApController();
@@ -2009,10 +2076,13 @@ class MainForm : Form
             string name = d.Name;
             BeginInvoke(new Action(delegate()
             {
-                DialogResult r = MessageBox.Show(this,
-                    "新设备请求连接：\n\n" + name + "\nIP：" + (ip == null ? "未分配（允许后自动获取）" : ip) + "\nMAC：" + mac +
-                    "\n\n允许它上网吗？",
-                    "主人确认连接", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (!running || exiting) return;
+                DialogResult r;
+                using (ConfirmDialog dlg = new ConfirmDialog(name, ip, mac, 15))
+                {
+                    r = dlg.ShowDialog(this);
+                }
+                if (exiting) return;
                 if (r == DialogResult.Yes) AllowDevice(mac, ip);
                 else DenyDevice(mac, ip);
             }));

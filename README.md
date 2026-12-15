@@ -79,7 +79,7 @@ copy /Y app.config 360WiFi3Shell.exe.config
 - DHCP 由壳内置 UDP 服务负责（`192.168.137.2-254`，网关/DNS `192.168.137.1` + 上游 DNS）。
 - 启动时自动创建防火墙放行规则 `360WiFi3Shell_DHCP`（UDP 67）和 `360WiFi3Shell_DNS`（UDP 53），并屏蔽 svchost 自带 ICS DHCP（`360WiFi3Shell_BlockIcsDHCP_In/Out`），保证只有壳的 DHCP 分配地址。
 - 每台设备上下行由 WinDivert 在热点网卡按 IP 统计。
-- 主人确认：启用后 DHCP 只给白名单 MAC 分配地址，未确认/被拒的 MAC 拿不到新地址；同时用 WFP 在 `IPFORWARD_V4` 层丢弃该 MAC 对应 IP 的转发包（上传和下载都丢弃），`MTK_AP_WriteStaAccessInternetFlag` 和 `netsh advfirewall` 按 IP 规则作为兜底。弹窗允许后解除阻断并分配地址。
+- 主人确认：启用后 DHCP 只给白名单 MAC 分配地址，未确认/被拒的 MAC 拿不到新地址；同时用 WFP 在 `IPFORWARD_V4` 层丢弃该 MAC 对应 IP 的转发包（上传和下载都丢弃），`MTK_AP_WriteStaAccessInternetFlag` 和 `netsh advfirewall` 按 IP 规则作为兜底。确认弹窗带 15 秒倒计时，倒计时结束未选择自动按“禁止”处理；点“允许”后解除阻断并分配地址。
 
 ## 许可证
 
