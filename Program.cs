@@ -245,6 +245,8 @@ class DhcpServer
 
     // Set by the UI: returns false for devices still pending confirmation or denied.
     public Func<string, bool> Authorized;
+    // Reports an unapproved client's requested IP so the UI can block it at the forwarding layer.
+    public Action<string, string> OnClientIp;
 
     public DhcpServer(IPAddress server, IPAddress gateway, IPAddress[] dns)
     {
@@ -500,6 +502,22 @@ class DhcpServer
 
         Log("msg " + msg + " " + mac + " requested=" + (requested == null ? "-" : requested.ToString()) + " host=" + host);
 
+        Func<string, bool> auth = Authorized;
+        if (auth != null && !auth(mac))
+        {
+            if (msg == 1 || msg == 3)
+            {
+                if (requested != null && InPool(requested))
+                {
+                    Action<string, string> cb = OnClientIp;
+                    if (cb != null) { try { cb(mac, requested.ToString()); } catch { } }
+                }
+                if (msg == 3) Send(b, 6, IPAddress.Any, true);
+                Log("reject " + mac + " msg=" + msg + " requested=" + (requested == null ? "-" : requested.ToString()));
+            }
+            return;
+        }
+
         if (msg == 1)
         {
             DhcpLease offer = GetOrCreate(mac, requested, host);
@@ -714,6 +732,242 @@ class NetMeter
     }
 }
 
+class ClientBlocker
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmSession0
+    {
+        public Guid sessionKey;
+        public IntPtr displayName;
+        public IntPtr displayDescription;
+        public uint flags;
+        public uint txnWaitTimeoutInMSec;
+        public uint processId;
+        public IntPtr sid;
+        public IntPtr username;
+        [MarshalAs(UnmanagedType.Bool)] public bool kernelMode;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmSubLayer0
+    {
+        public Guid subLayerKey;
+        public IntPtr displayName;
+        public IntPtr displayDescription;
+        public uint flags;
+        public IntPtr providerKey;
+        public uint providerDataSize;
+        public IntPtr providerDataData;
+        public ushort weight;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpValue0
+    {
+        public uint type;
+        public IntPtr value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmFilterCondition0
+    {
+        public Guid fieldKey;
+        public uint matchType;
+        public FwpValue0 conditionValue;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmAction0
+    {
+        public uint type;
+        public Guid filterType;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    private struct Filter0Context
+    {
+        [FieldOffset(0)] public ulong rawContext;
+        [FieldOffset(0)] public Guid providerContextKey;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmFilter0
+    {
+        public Guid filterKey;
+        public IntPtr displayName;
+        public IntPtr displayDescription;
+        public uint flags;
+        public IntPtr providerKey;
+        public uint providerDataSize;
+        public IntPtr providerDataData;
+        public Guid layerKey;
+        public Guid subLayerKey;
+        public FwpValue0 weight;
+        public uint numFilterConditions;
+        public IntPtr filterConditions;
+        public FwpmAction0 action;
+        public Filter0Context context;
+        public IntPtr reserved;
+        public ulong filterId;
+        public FwpValue0 effectiveWeight;
+    }
+
+    [DllImport("fwpuclnt.dll")]
+    private static extern uint FwpmEngineOpen0(IntPtr serverName, uint authnService, IntPtr authIdentity, ref FwpmSession0 session, out IntPtr engineHandle);
+    [DllImport("fwpuclnt.dll")]
+    private static extern uint FwpmSubLayerAdd0(IntPtr engineHandle, ref FwpmSubLayer0 subLayer, IntPtr sd);
+    [DllImport("fwpuclnt.dll")]
+    private static extern uint FwpmFilterAdd0(IntPtr engineHandle, ref FwpmFilter0 filter, IntPtr sd, out ulong id);
+    [DllImport("fwpuclnt.dll")]
+    private static extern uint FwpmFilterDeleteById0(IntPtr engineHandle, ulong id);
+    [DllImport("fwpuclnt.dll")]
+    private static extern uint FwpmEngineClose0(IntPtr engineHandle);
+
+    private static readonly Guid SubLayerKey = new Guid("7c9e6679-7425-40de-944b-e07fc1f90ae7");
+    private static readonly Guid LayerIpForwardV4 = new Guid("a82acc24-4ee1-4ee1-b465-fd1d25cb10a4");
+    private static readonly Guid CondIpSourceAddress = new Guid("ae96897e-2e94-4bc9-b313-b27ee80e574d");
+    private static readonly Guid CondIpDestinationAddress = new Guid("2d79133b-b390-45c6-8699-acaceaafed33");
+    private static readonly Guid BlockFilterType = new Guid("a5b2c3d4-1111-2222-3333-444455556666");
+
+    private IntPtr engine = IntPtr.Zero;
+    private IntPtr namePtr = IntPtr.Zero;
+    private IntPtr descPtr = IntPtr.Zero;
+    private bool ready;
+    private readonly object sync = new object();
+    private readonly Dictionary<string, List<ulong>> filters = new Dictionary<string, List<ulong>>();
+
+    public ClientBlocker()
+    {
+        namePtr = Marshal.StringToHGlobalUni("360WiFi3Shell Block");
+        descPtr = Marshal.StringToHGlobalUni("Block unconfirmed or denied clients");
+        try
+        {
+            FwpmSession0 session = new FwpmSession0();
+            session.sessionKey = Guid.NewGuid();
+            session.flags = 1; // FWPM_SESSION_FLAG_DYNAMIC: filters go away when the process exits
+            uint hr = FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, ref session, out engine);
+            if (hr != 0)
+            {
+                engine = IntPtr.Zero;
+                AppLog.Write("WFP open failed hr=0x" + hr.ToString("X8"));
+                return;
+            }
+            FwpmSubLayer0 sub = new FwpmSubLayer0();
+            sub.subLayerKey = SubLayerKey;
+            sub.displayName = namePtr;
+            sub.displayDescription = descPtr;
+            sub.weight = 0xFFFF;
+            hr = FwpmSubLayerAdd0(engine, ref sub, IntPtr.Zero);
+            if (hr != 0 && hr != 0x80320009) // already exists is fine
+            {
+                AppLog.Write("WFP sublayer failed hr=0x" + hr.ToString("X8"));
+                return;
+            }
+            ready = true;
+            AppLog.Write("WFP blocker ready");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("WFP init error " + ex.Message);
+        }
+    }
+
+    private static uint IpToU32(IPAddress ip)
+    {
+        byte[] a = ip.GetAddressBytes();
+        return ((uint)a[0] << 24) | ((uint)a[1] << 16) | ((uint)a[2] << 8) | a[3];
+    }
+
+    private uint AddFilter(Guid condKey, uint ipVal, out ulong id)
+    {
+        FwpmFilterCondition0 cond = new FwpmFilterCondition0();
+        cond.fieldKey = condKey;
+        cond.matchType = 0; // FWP_MATCH_EQUAL
+        cond.conditionValue.type = 3; // FWP_UINT32
+        cond.conditionValue.value = new IntPtr(unchecked((int)ipVal));
+        IntPtr condBuf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FwpmFilterCondition0)));
+        try
+        {
+            Marshal.StructureToPtr(cond, condBuf, false);
+            FwpmFilter0 f = new FwpmFilter0();
+            f.filterKey = Guid.NewGuid();
+            f.displayName = namePtr;
+            f.displayDescription = descPtr;
+            f.layerKey = LayerIpForwardV4;
+            f.subLayerKey = SubLayerKey;
+            f.weight.type = 0; // FWP_EMPTY = auto weight
+            f.numFilterConditions = 1;
+            f.filterConditions = condBuf;
+            f.action.type = 0x1001; // FWP_ACTION_BLOCK
+            f.action.filterType = BlockFilterType;
+            return FwpmFilterAdd0(engine, ref f, IntPtr.Zero, out id);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(condBuf);
+        }
+    }
+
+    public bool Ready { get { return ready; } }
+
+    public void Block(string ip)
+    {
+        IPAddress addr;
+        if (string.IsNullOrEmpty(ip) || !IPAddress.TryParse(ip, out addr) || addr.AddressFamily != AddressFamily.InterNetwork) return;
+        lock (sync)
+        {
+            if (!ready || engine == IntPtr.Zero || filters.ContainsKey(ip)) return;
+            uint val = IpToU32(addr);
+            List<ulong> ids = new List<ulong>();
+            ulong id;
+            uint hrSrc = AddFilter(CondIpSourceAddress, val, out id);
+            if (hrSrc == 0) ids.Add(id);
+            uint hrDst = AddFilter(CondIpDestinationAddress, val, out id);
+            if (hrDst == 0) ids.Add(id);
+            if (ids.Count > 0)
+            {
+                filters[ip] = ids;
+                AppLog.Write("WFP block " + ip + " filters=" + ids.Count + " hr=0x" + hrSrc.ToString("X8") + "/0x" + hrDst.ToString("X8"));
+            }
+            else
+            {
+                AppLog.Write("WFP block failed " + ip + " hr=0x" + hrSrc.ToString("X8") + "/0x" + hrDst.ToString("X8"));
+            }
+        }
+    }
+
+    public void Unblock(string ip)
+    {
+        if (string.IsNullOrEmpty(ip)) return;
+        lock (sync)
+        {
+            List<ulong> ids;
+            if (!filters.TryGetValue(ip, out ids)) return;
+            foreach (ulong id in ids)
+            {
+                try { FwpmFilterDeleteById0(engine, id); } catch { }
+            }
+            filters.Remove(ip);
+            AppLog.Write("WFP unblock " + ip);
+        }
+    }
+
+    public void Clear()
+    {
+        lock (sync)
+        {
+            foreach (KeyValuePair<string, List<ulong>> kv in filters)
+            {
+                foreach (ulong id in kv.Value)
+                {
+                    try { FwpmFilterDeleteById0(engine, id); } catch { }
+                }
+            }
+            filters.Clear();
+        }
+    }
+}
+
 class IniFile
 {
     private readonly string path;
@@ -798,6 +1052,10 @@ class MainForm : Form
     private readonly object helperProcLock = new object();
     private Process helperProc;
     private int icsGeneration;
+    private ClientBlocker blocker;
+    private readonly object blockSync = new object();
+    private readonly Dictionary<string, string> blockedIpByMac = new Dictionary<string, string>();
+    private readonly Dictionary<string, int> blockedRefCount = new Dictionary<string, int>();
 
     private TextBox txtSsid;
     private TextBox txtPsk;
@@ -966,6 +1224,7 @@ class MainForm : Form
         ReloadConnections();
         loadingSettings = false;
         try { NativeAp.SendMessage(txtPsk.Handle, 0x1501, (IntPtr)1, "留空=无密码"); } catch { }
+        try { blocker = new ClientBlocker(); } catch { blocker = null; }
         Thread fw = new Thread(delegate() { EnsureFirewallRules(); });
         fw.IsBackground = true;
         fw.Start();
@@ -977,6 +1236,13 @@ class MainForm : Form
         RunNetsh("advfirewall firewall add rule name=\"360WiFi3Shell_DHCP\" dir=in action=allow protocol=UDP localport=67 profile=any");
         RunNetsh("advfirewall firewall delete rule name=\"360WiFi3Shell_DNS\"");
         RunNetsh("advfirewall firewall add rule name=\"360WiFi3Shell_DNS\" dir=in action=allow protocol=UDP localport=53 profile=any");
+        // Windows ICS runs its own DHCP allocator inside svchost on 192.168.137.1:67;
+        // silence it so only our DHCP server (which enforces owner confirmation) can hand out leases.
+        string svchost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "svchost.exe");
+        RunNetsh("advfirewall firewall delete rule name=\"360WiFi3Shell_BlockIcsDHCP_In\"");
+        RunNetsh("advfirewall firewall add rule name=\"360WiFi3Shell_BlockIcsDHCP_In\" dir=in action=block program=\"" + svchost + "\" protocol=UDP localport=67 profile=any");
+        RunNetsh("advfirewall firewall delete rule name=\"360WiFi3Shell_BlockIcsDHCP_Out\"");
+        RunNetsh("advfirewall firewall add rule name=\"360WiFi3Shell_BlockIcsDHCP_Out\" dir=out action=block program=\"" + svchost + "\" protocol=UDP localport=67 profile=any");
     }
 
     private void ReloadConnections()
@@ -1340,6 +1606,7 @@ class MainForm : Form
                 IPAddress.Parse("192.168.137.1"),
                 GetUpstreamDns(upName));
             dhcp.Authorized = IsAllowedForDhcp;
+            dhcp.OnClientIp = OnDhcpClientIp;
             dhcp.Start();
             AppLog.Write("DHCP started");
         }
@@ -1398,6 +1665,7 @@ class MainForm : Form
         SetBusy(true, "正在关闭...");
         CancelIcsHelper();
         int gen = ++icsGeneration;
+        ClearClientBlocks();
         if (dhcp != null) { dhcp.Stop(); dhcp = null; }
         if (meter != null) { meter.Stop(); meter = null; }
         if (deviceTimer != null) deviceTimer.Stop();
@@ -1441,6 +1709,7 @@ class MainForm : Form
     {
         CancelIcsHelper();
         icsGeneration++;
+        ClearClientBlocks();
         if (dhcp != null) { dhcp.Stop(); dhcp = null; }
         if (meter != null) { meter.Stop(); meter = null; }
         if (deviceTimer != null) deviceTimer.Stop();
@@ -1477,6 +1746,16 @@ class MainForm : Form
     {
         confirmRequired = chkConfirm.Checked;
         if (ini != null) ini.Set("confirm", chkConfirm.Checked ? "1" : "0");
+        if (!confirmRequired && pendingMacs.Count > 0)
+        {
+            List<string> pend = new List<string>(pendingMacs);
+            pendingMacs.Clear();
+            foreach (string m in pend)
+            {
+                ReleaseClientBlock(m);
+                SetAccessFlag(m, 1);
+            }
+        }
     }
 
     private bool IsAllowedForDhcp(string mac)
@@ -1486,6 +1765,72 @@ class MainForm : Form
             if (deniedMacs.Contains(mac)) return false;
             if (!confirmRequired) return true;
             return allowedMacs.Contains(mac);
+        }
+    }
+
+    private void OnDhcpClientIp(string mac, string ip)
+    {
+        bool block;
+        lock (allowedMacs)
+        {
+            block = deniedMacs.Contains(mac) || (confirmRequired && !allowedMacs.Contains(mac));
+        }
+        if (block) EnforceClientBlock(mac, ip);
+    }
+
+    private void EnforceClientBlock(string mac, string ip)
+    {
+        if (string.IsNullOrEmpty(mac) || string.IsNullOrEmpty(ip)) return;
+        IPAddress addr;
+        if (!IPAddress.TryParse(ip, out addr) || addr.AddressFamily != AddressFamily.InterNetwork) return;
+        byte[] a = addr.GetAddressBytes();
+        if (a[0] != 192 || a[1] != 168 || a[2] != 137) return;
+        lock (blockSync)
+        {
+            string old;
+            if (blockedIpByMac.TryGetValue(mac, out old))
+            {
+                if (old == ip) return;
+                ReleaseClientBlockLocked(mac);
+            }
+            blockedIpByMac[mac] = ip;
+            int n;
+            blockedRefCount.TryGetValue(ip, out n);
+            blockedRefCount[ip] = n + 1;
+            if (n == 0 && blocker != null) blocker.Block(ip);
+        }
+    }
+
+    private void ReleaseClientBlockLocked(string mac)
+    {
+        string ip;
+        if (!blockedIpByMac.TryGetValue(mac, out ip)) return;
+        blockedIpByMac.Remove(mac);
+        int n;
+        if (blockedRefCount.TryGetValue(ip, out n))
+        {
+            n--;
+            if (n <= 0)
+            {
+                blockedRefCount.Remove(ip);
+                if (blocker != null) blocker.Unblock(ip);
+            }
+            else blockedRefCount[ip] = n;
+        }
+    }
+
+    private void ReleaseClientBlock(string mac)
+    {
+        lock (blockSync) { ReleaseClientBlockLocked(mac); }
+    }
+
+    private void ClearClientBlocks()
+    {
+        lock (blockSync)
+        {
+            blockedIpByMac.Clear();
+            blockedRefCount.Clear();
+            if (blocker != null) blocker.Clear();
         }
     }
 
@@ -1594,6 +1939,8 @@ class MainForm : Form
         {
             string ip;
             if (arp.TryGetValue(d.Mac, out ip)) d.Ip = ip;
+            if ((pendingMacs.Contains(d.Mac) || deniedMacs.Contains(d.Mac)) && !string.IsNullOrEmpty(d.Ip))
+                EnforceClientBlock(d.Mac, d.Ip);
             long[] cur;
             if (d.Ip != null && traffic.TryGetValue(d.Ip, out cur))
             {
@@ -1652,7 +1999,11 @@ class MainForm : Form
             // Block at the driver level first, then keep DHCP from leasing an address
             // (DhcpServer.Authorized rejects unconfirmed MACs) and keep the IP rule as fallback.
             SetAccessFlag(d.Mac, 0);
-            if (d.Ip != null) BlockDevice(d.Mac, d.Ip);
+            if (d.Ip != null)
+            {
+                BlockDevice(d.Mac, d.Ip);
+                EnforceClientBlock(d.Mac, d.Ip);
+            }
             string mac = d.Mac;
             string ip = d.Ip;
             string name = d.Name;
@@ -1676,6 +2027,7 @@ class MainForm : Form
             allowedMacs.Add(mac); deniedMacs.Remove(mac);
             SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
         }
+        ReleaseClientBlock(mac);
         UnblockDevice(mac);
         SetAccessFlag(mac, 1);
         AppLog.Write("device allowed " + mac);
@@ -1692,6 +2044,7 @@ class MainForm : Form
             SaveMacSet("allowed", allowedMacs); SaveMacSet("denied", deniedMacs);
         }
         BlockDevice(mac, ip);
+        EnforceClientBlock(mac, ip);
         SetAccessFlag(mac, 0);
         AppLog.Write("device denied " + mac);
         string m = mac;
