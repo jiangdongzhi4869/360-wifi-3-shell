@@ -68,7 +68,7 @@ copy /Y app.config 360WiFi3Shell.exe.config
 
 依赖放在 `deps/`，说明和哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`；驱动在 `deps/driver/`。
 
-`RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。仓库为私有个人备份，不要再分发。
+`RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。这些第三方文件不在本仓库代码许可证（PolyForm Noncommercial 1.0.0）的覆盖范围内，仅按各自原许可使用；商用或再分发前请自行确认授权。
 
 ## 实现要点
 
@@ -80,3 +80,9 @@ copy /Y app.config 360WiFi3Shell.exe.config
 - 启动时自动创建防火墙放行规则 `360WiFi3Shell_DHCP`（UDP 67）和 `360WiFi3Shell_DNS`（UDP 53），不依赖旧版 360AP 留下的规则。
 - 每台设备上下行由 WinDivert 在热点网卡按 IP 统计。
 - 主人确认：新 MAC 先加 `netsh advfirewall` 阻断规则，弹窗允许后删除规则并写白名单。
+
+## 许可证
+
+本仓库原创代码与文档采用 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权：仅允许非商业用途使用、修改和分发，详见 `LICENSE.md`。
+
+第三方组件（`deps/` 下的 MediaTek/COMFAST 文件与驱动包、WinDivert）版权归各自权利人，遵循各自许可，不在上述许可证范围内。
