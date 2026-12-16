@@ -5,7 +5,7 @@
 ## 结构
 
 - `Program.cs`：x86 主程序（WinForms），MediaTek AP API、内置 DHCP、设备列表、主人确认、WinDivert 统计。
-- `IcsHelper64.cs`：x64 ICS 助手。32 位进程直接调 `HNetCfg` 只能写 IP，初始化不了 ICS 的 DNS/NAT。
+- `IcsHelper64.cs`：x64 ICS 助手。32 位进程直接调 `HNetCfg` 只能写 IP，初始化不了 ICS 的 DNS/NAT。构建后生成 `IcsHelper64.exe`，不在 `deps\` 中保存。
 - `app.manifest` / `app.config`：管理员权限、PerMonitorV2 DPI。
 - `360WiFi3Shell.ico`：程序图标（豆包生成的 Wi-Fi 图标）。
 - `AssemblyInfo.cs`：版本信息。
@@ -49,10 +49,9 @@ copy /Y app.config 360WiFi3Shell.exe.config
 ### 组装运行目录
 
 1. 新建一个空目录作为运行目录（不要在源码目录里直接运行）。
-2. 复制构建生成的 `360WiFi3Shell.exe`。
-3. 把 `deps\` 根目录下的运行文件复制到该目录（`deps\driver\` 是驱动，不需要复制进运行目录）。
-4. 如果修改并重新编译过 `IcsHelper64.cs`，用新生成的 `IcsHelper64.exe` 覆盖旧文件。
-5. `settings.ini` 不需要复制，首次运行会自动生成。
+2. 复制构建生成的 `360WiFi3Shell.exe` 和 `IcsHelper64.exe`。
+3. 把 `deps\` 根目录下的运行文件复制到该目录（`deps\driver\` 是驱动，不需要复制进运行目录）。`IcsHelper64.exe` 由 `IcsHelper64.cs` 编译生成，不在 `deps\` 里。
+4. `settings.ini` 不需要复制，首次运行会自动生成。
 
 ### 安装驱动
 
