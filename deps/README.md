@@ -1,6 +1,6 @@
 # deps — 运行依赖
 
-把本目录的所有文件复制到 `360WiFi3Shell.exe` 同目录；另外把仓库根目录构建生成的 `360WiFi3Shell.exe`、`IcsHelper64.exe` 也放进该目录即可运行。
+把本目录的所有文件复制到 `360WiFi3Shell.exe` 同目录即可运行。
 
 > 新机器先装网卡驱动：见 `driver/README.md`（优先 `driver/7603U_1.5.39.193.exe`）。
 
@@ -11,9 +11,8 @@
 | `RaAPAPI.dll` | MediaTek SoftAP API（1.1.13.9，x86） |
 | `APDefault.ini` / `HWID.ini` / `device.dat` / `LibOuiAp.dat` | MediaTek 设备识别与默认配置 |
 | `ICSDHCP.dll` / `ICSDHCP.ini` / `360APDHCPSvr.ini` | MediaTek DHCP/NAT 兼容组件 |
+| `IcsHelper64.exe` | x64 ICS 助手（由 `IcsHelper64.cs` 编译） |
 | `360WiFi3Shell.exe.config` | DPI 配置（由 `app.config` 复制） |
-
-`IcsHelper64.exe` 不在本目录保存：运行根目录 `build.cmd` 时会由 `IcsHelper64.cs` 编译生成，再和 `360WiFi3Shell.exe` 一起复制到运行目录。
 
 ## 每台设备速度（可选）
 
@@ -32,6 +31,7 @@
 
 - MediaTek：360AP 便携版 5.3.0.5010 的 MediaTek 组件。
 - WinDivert：<https://github.com/basil00/WinDivert/releases> 的 `WinDivert-2.2.2-A.zip`（x86）。
+- `IcsHelper64.exe`：本仓库 `IcsHelper64.cs` 编译。
 
 ## 校验
 

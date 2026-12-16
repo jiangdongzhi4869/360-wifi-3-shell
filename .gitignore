@@ -18,4 +18,3 @@ WinDivert*
 # 运行依赖目录：允许提交
 !deps/
 !deps/**
-/deps/IcsHelper64.exe
