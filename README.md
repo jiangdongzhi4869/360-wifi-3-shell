@@ -81,6 +81,17 @@ copy /Y app.config 360WiFi3Shell.exe.config
 - 每台设备上下行由 WinDivert 在热点网卡按 IP 统计。
 - 主人确认：启用后 DHCP 只给白名单 MAC 分配地址，未确认/被拒的 MAC 拿不到新地址；同时用 WFP 在 `IPFORWARD_V4` 层丢弃该 MAC 对应 IP 的转发包（上传和下载都丢弃），`MTK_AP_WriteStaAccessInternetFlag` 和 `netsh advfirewall` 按 IP 规则作为兜底。确认弹窗带 15 秒倒计时，倒计时结束未选择自动按“禁止”处理；点“允许”后解除阻断并分配地址。
 
+## 校园网模式说明（不适配）
+
+本壳**不提供**原版 360 随身WiFi 的“校园网模式”，校园网认证环境（Dr.COM、锐捷、iNode、深澜等限制多设备/检测共享的网络）不在支持范围内。原因：
+
+- **没有实测环境**：开发机没有校园网和认证客户端，无法验证兼容性，不能保证对任何学校生效。
+- **原版实现侵入性太强**：拆 `360WifiSchool.dll` 看到的做法是向校园网认证客户端进程注入 DLL（`CreateRemoteThread`/`rundll32`），内联 Hook `GetAdaptersInfo`/`GetAdaptersAddresses`、WMI、注册表、`OpenService`/`ControlService`、`CreateProcess`（伪造 `netsh`/`ipconfig` 输出）、`ZwQuerySystemInformation` 等大量系统 API 来隐藏热点网卡、ICS 服务和 360AP 进程，另外还带内核驱动 `netfilter.sys` 的 ioctl 去关掉限 WiFi 驱动。本壳不逆向/不调用 360 的闭源组件，也不引入进程注入和内核驱动这种高风险、容易被安全软件拦截的实现。
+- **本壳只做标准共享**：使用 Windows ICS NAT + 自带 DHCP + 主人确认/WFP 阻断，没有做 TTL、UA 或网卡/服务隐藏等反检测伪装，连上校园网的认证客户端后很可能被识别为多设备共享。
+- **合规与稳定性**：多数学校禁止私自共享/多设备上网，绕过检测可能违反校规并导致断网、冻结账号；新版认证客户端也会更新检测手段，这类绕过本来就不稳定。
+
+适用场景：家庭/普通宽带/手机热点等正常网络环境。
+
 ## 许可证
 
 本仓库原创代码与文档采用 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权：仅允许非商业用途使用、修改和分发，详见 `LICENSE.md`。
