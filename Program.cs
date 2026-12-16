@@ -40,6 +40,16 @@ static class NativeAp
     public static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+    [DllImport("wlanapi.dll")]
+    public static extern int WlanOpenHandle(uint clientVersion, IntPtr reserved, out uint negotiatedVersion, out IntPtr clientHandle);
+    [DllImport("wlanapi.dll")]
+    public static extern int WlanCloseHandle(IntPtr clientHandle, IntPtr reserved);
+    [DllImport("wlanapi.dll")]
+    public static extern int WlanEnumInterfaces(IntPtr clientHandle, IntPtr reserved, out IntPtr interfaceList);
+    [DllImport("wlanapi.dll")]
+    public static extern int WlanDisconnect(IntPtr clientHandle, ref Guid interfaceGuid, IntPtr reserved);
+    [DllImport("wlanapi.dll")]
+    public static extern void WlanFreeMemory(IntPtr memory);
 }
 
 class ApController
@@ -81,7 +91,46 @@ class ApController
         return p;
     }
 
-    public bool Start(string ssid, string psk, int channel, IntPtr hwnd)
+    private static bool DisconnectWlanAdapter(string adapterDesc)
+    {
+        uint ver; IntPtr h = IntPtr.Zero;
+        if (NativeAp.WlanOpenHandle(2, IntPtr.Zero, out ver, out h) != 0) return false;
+        IntPtr list = IntPtr.Zero;
+        try
+        {
+            if (NativeAp.WlanEnumInterfaces(h, IntPtr.Zero, out list) != 0) return false;
+            int n = Marshal.ReadInt32(list, 0);
+            if (n < 0 || n > 64) n = 0;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                int off = 8;
+                for (int i = 0; i < n; i++)
+                {
+                    Guid g = (Guid)Marshal.PtrToStructure((IntPtr)(list.ToInt64() + off), typeof(Guid));
+                    string desc = Marshal.PtrToStringUni((IntPtr)(list.ToInt64() + off + 16), 256);
+                    bool hit = pass == 0
+                        ? (!string.IsNullOrEmpty(adapterDesc) && desc != null && desc.IndexOf(adapterDesc, StringComparison.OrdinalIgnoreCase) >= 0)
+                        : (desc != null && desc.IndexOf("802.11n USB", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (hit)
+                    {
+                        int rc = NativeAp.WlanDisconnect(h, ref g, IntPtr.Zero);
+                        AppLog.Write("WlanDisconnect desc=" + (desc ?? "").TrimEnd('\0') + " rc=" + rc);
+                        return true;
+                    }
+                    off += 532;
+                }
+            }
+            return false;
+        }
+        catch { return false; }
+        finally
+        {
+            if (list != IntPtr.Zero) { try { NativeAp.WlanFreeMemory(list); } catch { } }
+            try { NativeAp.WlanCloseHandle(h, IntPtr.Zero); } catch { }
+        }
+    }
+
+    public bool Start(string ssid, string psk, int channel, IntPtr hwnd, string adapterDesc)
     {
         Stop();
         LastError = "";
@@ -96,6 +145,12 @@ class ApController
 
         rc = NativeAp.MTK_AP_SetAPSetting(setting);
         if (rc != 1) { LastError = "MTK_AP_SetAPSetting = " + rc; return false; }
+
+        // SetAPSetting starts a Native WiFi connect on the AP adapter; MTK_AP_Run then
+        // stalls ~9s waiting for that profile to be removed before switching to AP mode.
+        // Cancelling the pending connection first cuts Run to under 1s.
+        DisconnectWlanAdapter(adapterDesc);
+        Thread.Sleep(200);
 
         rc = NativeAp.MTK_AP_Run();
         // -29 means MediaTek's own ICS step failed. The AP itself is up;
@@ -1460,22 +1515,23 @@ class MainForm : Form
         }
 
         IntPtr hwnd = Handle;
+        string apDesc = apConn == null ? "" : apConn.DeviceName;
         starting = true;
         SetBusy(true, "启动中...");
 
-        Thread t = new Thread(delegate() { DoStartAp(ssid, psk, hwnd); });
+        Thread t = new Thread(delegate() { DoStartAp(ssid, psk, hwnd, apDesc); });
         t.SetApartmentState(ApartmentState.STA);
         t.IsBackground = true;
         t.Start();
     }
 
-    private void DoStartAp(string ssid, string psk, IntPtr hwnd)
+    private void DoStartAp(string ssid, string psk, IntPtr hwnd, string apDesc)
     {
         AppLog.Write("DoStartAp begin");
         string error = null;
         try
         {
-            if (!ap.Start(ssid, psk, 6, hwnd)) error = "热点启动失败：" + ap.LastError;
+            if (!ap.Start(ssid, psk, 6, hwnd, apDesc)) error = "热点启动失败：" + ap.LastError;
             AppLog.Write("ap.Start done error=" + (error == null ? "" : error));
         }
         catch (Exception ex)

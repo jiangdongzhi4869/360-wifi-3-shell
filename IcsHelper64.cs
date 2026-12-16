@@ -258,6 +258,17 @@ class IcsHelper64
             List<Conn> list = List();
             Conn up = Find(list, upName);
             Conn ap = Find(list, apName);
+            if (ap != null)
+            {
+                try
+                {
+                    dynamic c = sm.INetSharingConfigurationForINetConnection(ap.Obj);
+                    int t0 = Environment.TickCount;
+                    c.DisableSharing();
+                    Log("disable private ms=" + unchecked(Environment.TickCount - t0));
+                }
+                catch (Exception ex) { Log("disable private skipped " + ex.Message); }
+            }
             if (up != null)
             {
                 dynamic c = sm.INetSharingConfigurationForINetConnection(up.Obj);
@@ -266,19 +277,6 @@ class IcsHelper64
                     int t0 = Environment.TickCount;
                     c.DisableSharing();
                     Log("disable public ms=" + unchecked(Environment.TickCount - t0));
-                }
-            }
-            if (ap != null)
-            {
-                dynamic c = sm.INetSharingConfigurationForINetConnection(ap.Obj);
-                bool en = false;
-                try { en = (bool)c.SharingEnabled; } catch { }
-                Log("private enabled after public=" + en);
-                if (en)
-                {
-                    int t0 = Environment.TickCount;
-                    c.DisableSharing();
-                    Log("disable private ms=" + unchecked(Environment.TickCount - t0));
                 }
             }
         }

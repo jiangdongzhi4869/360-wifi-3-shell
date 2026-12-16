@@ -73,6 +73,7 @@ copy /Y app.config 360WiFi3Shell.exe.config
 ## 实现要点
 
 - `MTK_AP_Run` 返回 `-29` 是 MediaTek 自带 ICS 步骤失败；壳忽略它，AP 仍正常。
+- 启动提速：`MTK_AP_SetAPSetting` 会在 AP 网卡上发起一次 Native WiFi 连接，随后 `MTK_AP_Run` 里的 `SetVistaWindowsProfile` 删除/重建 WLAN 配置文件时会被 Windows WLAN AutoConfig 卡住约 9 秒。壳在 `SetAPSetting` 后对 360 网卡单独调用 `WlanDisconnect`（按 `802.11n USB Wireless LAN Card` 匹配，不碰其他网卡），再执行 `Run`，约 0.6–0.8 秒返回，AP 正常启动。
 - 无密码：密码留空时 `enumAuthenMode = 0` 且 PSK 为空，走驱动的开放网络分支；非空为 WPA2-PSK（`9`）。
 - 共享使用 Windows ICS：由 64 位 `IcsHelper64.exe` 配置共享、静态 IP 并确认 `ipnat` 运行；不再等待 ICS DNS 代理就绪（DNS 由内置 DHCP 直接下发上游/公共 DNS）。共享已是启用状态时跳过停用重配。
 - AP 启动后先启动内置 DHCP，ICS 配置在后台线程完成后才把状态切为“已开启”（期间界面保持“启动中...”）；关闭时停止 AP、DHCP 和 WFP 阻断后显示“已关闭”，程序运行期间保留 ICS 配置供下次快速开启，退出程序时才停用 ICS。
