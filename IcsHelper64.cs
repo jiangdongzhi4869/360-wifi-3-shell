@@ -192,10 +192,23 @@ class IcsHelper64
         else
         {
             bool was = false;
-            if ((bool)pc.SharingEnabled) { pc.DisableSharing(); was = true; }
-            if ((bool)qc.SharingEnabled) { qc.DisableSharing(); was = true; }
+            foreach (Conn c in list)
+            {
+                try
+                {
+                    dynamic cfg = sm.INetSharingConfigurationForINetConnection(c.Obj);
+                    if ((bool)cfg.SharingEnabled)
+                    {
+                        int t0 = Environment.TickCount;
+                        cfg.DisableSharing();
+                        was = true;
+                        Log("disable " + c.Name + " ms=" + unchecked(Environment.TickCount - t0));
+                    }
+                }
+                catch { }
+            }
             Log("enable was=" + was);
-            if (was) Thread.Sleep(500);
+            if (was) Thread.Sleep(300);
             pc.EnableSharing(0);
             qc.EnableSharing(1);
             EnsureService("ipnat");
@@ -208,26 +221,34 @@ class IcsHelper64
         return true;
     }
 
+    static bool ServiceRunning(string name)
+    {
+        try
+        {
+            using (ServiceController sc = new ServiceController(name))
+            {
+                return sc.Status == ServiceControllerStatus.Running;
+            }
+        }
+        catch { return false; }
+    }
+
     static bool Enable(string upName, string apName)
     {
         if (!EnsureConfigured(upName, apName)) return false;
-        int t0 = Environment.TickCount;
-        bool ok = DnsReady(30000);
-        Log("dns=" + ok + " ms=" + unchecked(Environment.TickCount - t0));
-        if (!ok)
+        EnsureService("ipnat");
+        // Clients receive upstream/public DNS from our own DHCP, so the ICS DNS proxy
+        // does not need to be ready before the hotspot is reported as open.
+        bool ipOk = HasGatewayIp(apName);
+        bool natOk = ServiceRunning("ipnat");
+        Log("enabled ip=" + ipOk + " ipnat=" + natOk);
+        if (!ipOk)
         {
-            // Never tear down a working share just because DNS is slow.
-            // Only fix prerequisites that are actually missing.
-            if (!HasGatewayIp(apName))
-            {
-                Log("missing ip, set static");
-                SetStaticIp(apName);
-                WaitForGatewayIp(apName, 1500);
-            }
-            ok = DnsReady(2000);
-            Log("dns after check=" + ok);
+            SetStaticIp(apName);
+            WaitForGatewayIp(apName, 1500);
+            ipOk = HasGatewayIp(apName);
         }
-        return ok;
+        return ipOk && natOk;
     }
 
     static void Disable(string upName, string apName)

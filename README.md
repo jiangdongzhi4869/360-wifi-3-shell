@@ -74,8 +74,8 @@ copy /Y app.config 360WiFi3Shell.exe.config
 
 - `MTK_AP_Run` 返回 `-29` 是 MediaTek 自带 ICS 步骤失败；壳忽略它，AP 仍正常。
 - 无密码：密码留空时 `enumAuthenMode = 0` 且 PSK 为空，走驱动的开放网络分支；非空为 WPA2-PSK（`9`）。
-- 共享使用 Windows ICS：由 64 位 `IcsHelper64.exe` 配置并自检 DNS。共享已是启用状态时跳过停用重配，DNS 改为轮询等待，不再靠重启服务重试。
-- AP 启动后先启动内置 DHCP，ICS 配置在后台线程完成后才把状态切为“已开启”（期间界面保持“启动中...”）；关闭时等 AP 停止和 ICS 停用全部完成后才显示“已关闭”。
+- 共享使用 Windows ICS：由 64 位 `IcsHelper64.exe` 配置共享、静态 IP 并确认 `ipnat` 运行；不再等待 ICS DNS 代理就绪（DNS 由内置 DHCP 直接下发上游/公共 DNS）。共享已是启用状态时跳过停用重配。
+- AP 启动后先启动内置 DHCP，ICS 配置在后台线程完成后才把状态切为“已开启”（期间界面保持“启动中...”）；关闭时停止 AP、DHCP 和 WFP 阻断后显示“已关闭”，程序运行期间保留 ICS 配置供下次快速开启，退出程序时才停用 ICS。
 - DHCP 由壳内置 UDP 服务负责（`192.168.137.2-254`，网关/DNS `192.168.137.1` + 上游 DNS）。
 - 启动时自动创建防火墙放行规则 `360WiFi3Shell_DHCP`（UDP 67）和 `360WiFi3Shell_DNS`（UDP 53），并屏蔽 svchost 自带 ICS DHCP（`360WiFi3Shell_BlockIcsDHCP_In/Out`），保证只有壳的 DHCP 分配地址。
 - 每台设备上下行由 WinDivert 在热点网卡按 IP 统计。

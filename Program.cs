@@ -1120,6 +1120,7 @@ class MainForm : Form
     private Process helperProc;
     private int icsGeneration;
     private ClientBlocker blocker;
+    private bool icsKept;
     private readonly object blockSync = new object();
     private readonly Dictionary<string, string> blockedIpByMac = new Dictionary<string, string>();
     private readonly Dictionary<string, int> blockedRefCount = new Dictionary<string, int>();
@@ -1723,6 +1724,7 @@ class MainForm : Form
         tray.ShowBalloonTip(2000, "360随身WiFi 3", "热点已开启：" + ssid, ToolTipIcon.Info);
         AppLog.Write("AP fully ready status=" + (icsOk ? "OK" : "PARTIAL"));
         if (!icsOk) StartIcsWatch(gen);
+        else icsKept = true;
     }
 
     private void StopHotspot()
@@ -1752,9 +1754,7 @@ class MainForm : Form
         string error = null;
         try { ap.Stop(); }
         catch (Exception ex) { error = ex.Message; }
-        AppLog.Write("Stop: ap.Stop " + unchecked(Environment.TickCount - t0));
-        bool ok = RunIcsHelper("disable", upName, apName, 30000);
-        AppLog.Write("Stop: ics disable ok=" + ok + " total=" + unchecked(Environment.TickCount - t0));
+        AppLog.Write("Stop: ap.Stop " + unchecked(Environment.TickCount - t0) + " (ICS kept configured)");
         try { BeginInvoke(new Action(delegate() { FinalizeStop(gen, error); })); }
         catch { running = false; }
     }
@@ -1783,6 +1783,7 @@ class MainForm : Form
         UnblockAll();
         pendingMacs.Clear();
         RunIcsHelper("disable", 30000);
+        icsKept = false;
         try
         {
             if (ics != null && upConn != null && apConn != null) ics.Disable(upConn, apConn);
@@ -2232,7 +2233,7 @@ class MainForm : Form
                 Thread.Sleep(50);
             }
         }
-        if (running) StopHotspotSync();
+        if (running || icsKept) StopHotspotSync();
         if (tray != null) tray.Visible = false;
     }
 
