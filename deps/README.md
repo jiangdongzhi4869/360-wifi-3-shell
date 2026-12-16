@@ -14,6 +14,10 @@
 | `IcsHelper64.exe` | x64 ICS 助手（由 `IcsHelper64.cs` 编译） |
 | `360WiFi3Shell.exe.config` | DPI 配置（由 `app.config` 复制） |
 
+## IcsHelper64.exe 说明
+
+`IcsHelper64.exe` 是本项目 `IcsHelper64.cs` 的预编译 x64 助手（不是 MediaTek/360 文件），由主程序通过 `IcsHelper64.exe enable|disable <上行网卡> <热点网卡>` 调用，负责启用/停用 Windows ICS 共享、设置热点网卡静态 IP `192.168.137.1/24` 并确认 `ipnat` 服务运行。修改 `IcsHelper64.cs` 后运行根目录 `build.cmd` 重新生成，并用新文件覆盖本目录版本。
+
 ## 每台设备速度（可选）
 
 | 文件 | 说明 |

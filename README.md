@@ -5,7 +5,7 @@
 ## 结构
 
 - `Program.cs`：x86 主程序（WinForms），MediaTek AP API、内置 DHCP、设备列表、主人确认、WinDivert 统计。
-- `IcsHelper64.cs`：x64 ICS 助手。32 位进程直接调 `HNetCfg` 只能写 IP，初始化不了 ICS 的 DNS/NAT。
+- `IcsHelper64.cs`：x64 ICS 助手源码。32 位主程序直接调 `HNetCfg` 只能写 IP，初始化不了 ICS 的 NAT/共享，所以由它负责启用/停用 Windows ICS、设置热点网卡静态 IP 并确认 `ipnat` 服务；`deps/IcsHelper64.exe` 是这个源码的预编译版本。
 - `app.manifest` / `app.config`：管理员权限、PerMonitorV2 DPI。
 - `360WiFi3Shell.ico`：程序图标（豆包生成的 Wi-Fi 图标）。
 - `AssemblyInfo.cs`：版本信息。
@@ -50,9 +50,8 @@ copy /Y app.config 360WiFi3Shell.exe.config
 
 1. 新建一个空目录作为运行目录（不要在源码目录里直接运行）。
 2. 复制构建生成的 `360WiFi3Shell.exe`。
-3. 把 `deps\` 根目录下的运行文件复制到该目录（`deps\driver\` 是驱动，不需要复制进运行目录）。
-4. 如果修改并重新编译过 `IcsHelper64.cs`，用新生成的 `IcsHelper64.exe` 覆盖旧文件。
-5. `settings.ini` 不需要复制，首次运行会自动生成。
+3. 把 `deps\` 根目录下的运行文件复制到该目录（`deps\driver\` 是驱动，不需要复制进运行目录）。其中 `deps\IcsHelper64.exe` 是 `IcsHelper64.cs` 的预编译助手，正常直接使用；如果修改过 `IcsHelper64.cs`，用 `build.cmd` 新生成的 `IcsHelper64.exe` 覆盖它。
+4. `settings.ini` 不需要复制，首次运行会自动生成。
 
 ### 安装驱动
 
@@ -67,13 +66,14 @@ copy /Y app.config 360WiFi3Shell.exe.config
 ## 运行时文件
 
 依赖放在 `deps/`，说明和哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`；驱动在 `deps/driver/`。
+`deps/IcsHelper64.exe` 是本项目 `IcsHelper64.cs` 的预编译 x64 ICS 助手（不是 MediaTek/360 文件），主程序通过 `IcsHelper64.exe enable|disable <上行网卡> <热点网卡>` 调用它。
 
 `RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。这些第三方文件不在本仓库代码许可证（PolyForm Noncommercial 1.0.0）的覆盖范围内，仅按各自原许可使用；商用或再分发前请自行确认授权。
 
 ## 实现要点
 
 - `MTK_AP_Run` 返回 `-29` 是 MediaTek 自带 ICS 步骤失败；壳忽略它，AP 仍正常。
-- 启动提速：`MTK_AP_SetAPSetting` 会在 AP 网卡上发起一次 Native WiFi 连接，随后 `MTK_AP_Run` 里的 `SetVistaWindowsProfile` 删除/重建 WLAN 配置文件时会被 Windows WLAN AutoConfig 卡住约 9 秒。壳在 `SetAPSetting` 后对 360 网卡单独调用 `WlanDisconnect`（按 `802.11n USB Wireless LAN Card` 匹配，不碰其他网卡），再执行 `Run`，约 0.6–0.8 秒返回，AP 正常启动。
+- 启动提速：`MTK_AP_SetAPSetting` 会在 AP 网卡上发起一次 Native WiFi 连接，随后 `MTK_AP_Run` 里的 `SetVistaWindowsProfile` 删除/重建 WLAN 配置文件时会被 Windows WLAN AutoConfig 卡住约 9 秒。壳在 `SetAPSetting` 后对 360 网卡单独调用 `WlanDisconnect`（按 `802.11n USB Wireless LAN Card` 匹配，不碰其他网卡），再执行 `Run`，约 0.6–0.8 秒返回，AP 正常启动。本机实测：首次开启约 2 秒，关闭约 0.7 秒，再次开启约 1.1 秒。
 - 无密码：密码留空时 `enumAuthenMode = 0` 且 PSK 为空，走驱动的开放网络分支；非空为 WPA2-PSK（`9`）。
 - 共享使用 Windows ICS：由 64 位 `IcsHelper64.exe` 配置共享、静态 IP 并确认 `ipnat` 运行；不再等待 ICS DNS 代理就绪（DNS 由内置 DHCP 直接下发上游/公共 DNS）。共享已是启用状态时跳过停用重配。
 - AP 启动后先启动内置 DHCP，ICS 配置在后台线程完成后才把状态切为“已开启”（期间界面保持“启动中...”）；关闭时停止 AP、DHCP 和 WFP 阻断后显示“已关闭”，程序运行期间保留 ICS 配置供下次快速开启，退出程序时才停用 ICS。
