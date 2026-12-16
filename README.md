@@ -92,6 +92,28 @@ copy /Y app.config 360WiFi3Shell.exe.config
 
 适用场景：家庭/普通宽带/手机热点等正常网络环境。
 
+### 附：原版 `360WifiSchool.dll` 静态分析记录
+
+以下为对备份的 `360WifiSchool.dll` / `360WifiSchool64.dll`（版本 5.3.0.3005）做静态分析（导出表、导入表、字符串）得到的逻辑摘要，未运行，也未分析 `APCore.dll` / `ApServer.dll`。
+
+#### 1. 找出并注入校园网客户端
+
+- 内置几十个客户端进程白名单：`DrClient.exe`（Dr.COM）、`iNode Client.exe`（H3C）、`rjwifi.exe` / `8021x.exe`（锐捷）、`ESurfingClient.exe`（天翼）、`Netkeeper.exe`、`SRun3K.exe`（深澜/思迅）、`ARClient.exe`、`WhistlePlatform.exe`、`DigitalChinaSupplicant.exe`、`Supplicant.exe` 等；既按进程名，也按文件描述和版本识别。
+- 注入方式：`OpenProcess` → `VirtualAllocEx` → `WriteProcessMemory` → `CreateRemoteThread`（还试 `NtCreateThreadEx`）/ `rundll32` 调导出序号 `RunDllFoo`，把 32/64 位对应的 `360WifiSchool.dll` / `360WifiSchool64.dll` 注入目标进程。
+- 导出的 `CanStartStub` / `CanStartStubEx` / `StartStub` / `StopStub` / `DoStub` / `EnableX` / `DoWorkBySafemon` 是给 360AP 主程序和安全卫士服务调用的入口；带 mutex / “already hooked” 防重复注入。
+
+#### 2. 注入后的 Hook 引擎（核心）
+
+- 自己的内联 Hook 引擎：改函数开头字节、`VirtualProtect`、`FlushInstructionCache`、`AddVectoredExceptionHandler`，支持 x86/x64 和 hotpatch；字符串里能看到 `InlineHookEngineStub`、`func_fake_*` 系列假函数。
+- 主要 Hook 点（都在校园客户端进程里伪造返回值）：
+  - **网卡枚举**：`GetAdaptersInfo`、`GetAdaptersAddresses`、`GetIfEntry`、`GetUdpTable`、SetupAPI `MacEnum_GetNextAdapterInfoHandle`（W32N55/W64N55）、WMI `CWbemObjectGet` / `Win32_NetworkAdapterConfiguration`、抓包库 `pcap_findalldevs` / `PacketOpenAdapter`，过滤掉 `802.11` / `wifi` / `Microsoft Hosted Network Virtual Adapter` / `Microsoft Virtual WiFi Miniport` / `360AP` 等条目。
+  - **网络配置 COM**：内联 hook `CoCreateInstance(CLSID_CNetCfg)` 和 `INetCfgBindingPath::IsEnabled` / `Enable` 的 vtable，隐藏热点网卡绑定，并假造 `DisableSharing`、`EnumNetBindingsForService` 等结果。
+  - **注册表**：hook `RegOpenKeyExA/W`、`RegQueryValueExA/W`，过滤 `NetworkCards`、`Class\{4D36E972-...}`、`Tcpip\Parameters\Interfaces` 下热点网卡的 `IPAddress` / `DhcpIPAddress` / `Description` / `NetCfgInstanceId` / `ProxyEnable` 等值。
+  - **服务/进程/窗口**：hook `OpenServiceA`、`ControlService` 隐藏 `SharedAccess`（ICS）、`ipnat`、`360wifinat/64`、`QHNAT`、`360AP`；`CreateToolhelp32Snapshot`、`Module32NextW`、`ZwQuerySystemInformation`（进程/模块/句柄枚举）隐藏 `360AP.exe`、`360WiFi` 模块；`FindWindowEx` / `EnumWindows` 隐藏 `Q360APWinClass` 等窗口。
+  - **命令行输出**：hook `CreateProcessA/W`、`GetExitCodeProcess`、`CreateFileA/W`，拦截 `netsh ... hostednetwork`、`ipconfig`、`cmd`、`rgwpasvc.exe`、`SRun3K` 等调用并伪造输出。
+  - **定时器**：针对 Dr.COM 和锐捷 4.0 的检测周期（60s/120s）hook `SetTimer` / `PostThreadMessageA`。
+- 另外还尝试加载内核驱动 `netfilter.sys`（设备 `\\.\netfilter`），通过 `DeviceIoControl` 的 “ShutdownWIFIlimit” 等 ioctl 关掉部分校园客户端自带的限 WiFi 驱动，并 hook `WlanHostedNetworkForceStop` 防止客户端强行关热点。
+
 ## 许可证
 
 本仓库原创代码与文档采用 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权：仅允许非商业用途使用、修改和分发，详见 `LICENSE.md`。
