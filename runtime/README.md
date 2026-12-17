@@ -55,5 +55,5 @@
 
 ## 版权
 
-- `RaAPAPI.dll` 等 MediaTek 文件版权归 MediaTek，仅供个人自用，不要再分发。
+- `RaAPAPI.dll` 等 MediaTek 文件版权归 MediaTek。
 - WinDivert 遵循其 LGPL 许可证，见 `WinDivert-LICENSE.txt`。

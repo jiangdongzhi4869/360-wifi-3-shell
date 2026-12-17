@@ -43,4 +43,4 @@
 
 ## 版权
 
-MediaTek 文件版权归 MediaTek，仅供个人自用，不要再分发；WinDivert 遵循 LGPL。
+MediaTek 文件版权归 MediaTek；WinDivert 遵循 LGPL。

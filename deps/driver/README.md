@@ -24,4 +24,4 @@
 
 ## 版权
 
-驱动版权归 MediaTek/COMFAST 各自所有，仅作个人设备备份，不要再分发。
+驱动版权归 MediaTek/COMFAST 各自所有。

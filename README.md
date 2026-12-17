@@ -68,7 +68,7 @@ copy /Y app.config 360WiFi3Shell.exe.config
 依赖放在 `deps/`，说明和哈希见 `deps/README.md`、`deps/SHA256SUMS.txt`；驱动在 `deps/driver/`。
 `deps/IcsHelper64.exe` 是本项目 `IcsHelper64.cs` 的预编译 x64 ICS 助手（不是 MediaTek/360 文件），主程序通过 `IcsHelper64.exe enable|disable <上行网卡> <热点网卡>` 调用它。
 
-`RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。这些第三方文件不在本仓库代码许可证（PolyForm Noncommercial 1.0.0）的覆盖范围内，仅按各自原许可使用；商用或再分发前请自行确认授权。
+`RaAPAPI.dll` 等 MediaTek 文件与驱动版权归 MediaTek/COMFAST；WinDivert 遵循 LGPL。这些第三方文件不在本仓库代码许可证（PolyForm Noncommercial 1.0.0）的覆盖范围内，仅按各自原许可使用。
 
 ## 实现要点
 
