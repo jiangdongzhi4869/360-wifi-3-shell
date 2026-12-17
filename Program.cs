@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using Microsoft.Win32;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -695,6 +696,14 @@ class NetMeter
     private static extern bool WinDivertRecv(IntPtr handle, byte[] packet, uint packetLen, out uint recvLen, IntPtr addr);
     [DllImport("WinDivert.dll", CallingConvention = CallingConvention.Cdecl, SetLastError = true)]
     private static extern bool WinDivertClose(IntPtr handle);
+    [DllImport("advapi32.dll", CallingConvention = CallingConvention.StdCall, SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenSCManager(string machineName, string databaseName, uint desiredAccess);
+    [DllImport("advapi32.dll", CallingConvention = CallingConvention.StdCall, SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenService(IntPtr scManager, string serviceName, uint desiredAccess);
+    [DllImport("advapi32.dll", CallingConvention = CallingConvention.StdCall, SetLastError = true)]
+    private static extern bool DeleteService(IntPtr service);
+    [DllImport("advapi32.dll", CallingConvention = CallingConvention.StdCall, SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr handle);
 
     private class Counters
     {
@@ -714,12 +723,84 @@ class NetMeter
     public string Error = "";
     public bool Available { get { return hNet != IntPtr.Zero || hFwd != IntPtr.Zero; } }
 
+    private static string WinDivertDriverPath()
+    {
+        string sysName = Environment.Is64BitOperatingSystem ? "WinDivert64.sys" : "WinDivert32.sys";
+        return Path.Combine(Application.StartupPath, sysName);
+    }
+
+    private static bool WinDivertServiceMatches(string want)
+    {
+        try
+        {
+            using (RegistryKey rk = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\WinDivert", false))
+            {
+                if (rk == null) return true; // not installed yet; WinDivert will install from this directory.
+                string cur = rk.GetValue("ImagePath") as string;
+                if (string.Equals(cur, want, StringComparison.OrdinalIgnoreCase)) return true;
+                AppLog.Write("WinDivert path mismatch cur=" + cur + " -> " + want);
+                return false;
+            }
+        }
+        catch { return true; }
+    }
+
+    private static void RemoveWinDivertService()
+    {
+        try
+        {
+            using (ServiceController sc = new ServiceController("WinDivert"))
+            {
+                if (sc.Status != ServiceControllerStatus.Stopped && sc.Status != ServiceControllerStatus.StopPending)
+                {
+                    try { sc.Stop(); sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(3)); } catch { }
+                }
+            }
+        }
+        catch { }
+        IntPtr scm = OpenSCManager(null, null, 0x0001);
+        if (scm == IntPtr.Zero) { AppLog.Write("WinDivert scm open failed " + Marshal.GetLastWin32Error()); return; }
+        try
+        {
+            IntPtr svc = OpenService(scm, "WinDivert", 0x00010000);
+            if (svc == IntPtr.Zero) { AppLog.Write("WinDivert service open failed " + Marshal.GetLastWin32Error()); return; }
+            try
+            {
+                bool ok = DeleteService(svc);
+                AppLog.Write("WinDivert service deleted ok=" + ok + " err=" + (ok ? 0 : Marshal.GetLastWin32Error()));
+            }
+            finally { CloseServiceHandle(svc); }
+        }
+        finally { CloseServiceHandle(scm); }
+    }
+
+    private IntPtr OpenWinDivert(string filter, int layer)
+    {
+        string want = @"\??\" + WinDivertDriverPath();
+        if (!WinDivertServiceMatches(want)) RemoveWinDivertService();
+        IntPtr h = WinDivertOpen(filter, layer, 0, 1);
+        if (h == (IntPtr)(-1))
+        {
+            int err = Marshal.GetLastWin32Error();
+            AppLog.Write("WinDivert open failed layer=" + layer + " err=" + err + ", reinstalling service");
+            RemoveWinDivertService();
+            h = WinDivertOpen(filter, layer, 0, 1);
+            if (h == (IntPtr)(-1))
+            {
+                err = Marshal.GetLastWin32Error();
+                AppLog.Write("WinDivert open retry failed layer=" + layer + " err=" + err);
+                h = IntPtr.Zero;
+            }
+        }
+        return h;
+    }
+
     public void Start()
     {
-        hNet = WinDivertOpen("ip", 0, 0, 1);
-        if (hNet == (IntPtr)(-1)) { Error = "WinDivert network: " + Marshal.GetLastWin32Error(); hNet = IntPtr.Zero; }
-        hFwd = WinDivertOpen("ip", 1, 0, 1);
-        if (hFwd == (IntPtr)(-1)) { Error += " forward: " + Marshal.GetLastWin32Error(); hFwd = IntPtr.Zero; }
+        hNet = OpenWinDivert("ip", 0);
+        if (hNet == IntPtr.Zero) Error = "WinDivert network: " + Marshal.GetLastWin32Error();
+        hFwd = OpenWinDivert("ip", 1);
+        if (hFwd == IntPtr.Zero) Error += " forward: " + Marshal.GetLastWin32Error();
         running = true;
         if (hNet != IntPtr.Zero) { tNet = new Thread(delegate() { Loop(hNet, net); }); tNet.IsBackground = true; tNet.Start(); }
         if (hFwd != IntPtr.Zero) { tFwd = new Thread(delegate() { Loop(hFwd, forward); }); tFwd.IsBackground = true; tFwd.Start(); }
